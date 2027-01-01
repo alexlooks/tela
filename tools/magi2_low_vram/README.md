@@ -6,6 +6,16 @@
 
 [Windows WorkBuddy 执行清单](WORKBUDDY.md) 包含 DMD2 四步和六步对照、缓存测试、低显存回归、Nsight Systems 及磁盘跟踪。使用 `phase1.py` 生成同种子测试。QTIP 解包改用四字节合并写入，压缩槽位在解包完成后可供异步上传复用。未修改默认步数或缓存策略，实机速度和画质待测。
 
+### 实机实测摘要（Windows，sm_86，8 GB 显存 / 32 GB 内存）
+
+- 正确性：`magi2_qtip`、`plan_make` 通过；`--qtip-only` 输出 `PASS QTIP MoE INT8 TC (cos=0.999950)`；`qtip_cuda` 通过；两个 `compute-sanitizer --tool memcheck` 均为 0 错误。
+- 与上一版 `a295e6f` 对照：同种子同参数下 1 步与 6 步输出均逐像素一致（PSNR 99 dB，MAE 0），未发现槽位提前释放造成的错帧或不稳定。
+- 6 步（`euler`、`shift 7/3`、DMD2 LoRA 1.0、`--vram-budget 6gb --ram-budget 10gb`，896×512×26 帧）：DiT 990.8 s、VAE 13.7 s、峰值显存 5.33 GiB、流式 614/617 块（vram:3, tier1:10, tier2:604）。旧版同配置 1059.7 s，差异在热噪声范围内。
+- 4 步同配置 DiT 747.5 s；画面可用，但细节和锐度低于 6 步，按官方建议不宜作为默认，保留 6 步。
+- 步级缓存：6 步下 `tea`、`taylor` 均 0 命中（音频 `rel_l1` 约 0.239，高于 0.22 阈值；6 步窗口本身也过短），开启后 DiT 1120.1 s / 1087.8 s 反而更慢；默认仍为 `off`。
+- 显存与 I/O：单步读取约 137.3 GB，等于模型文件大小，每步完整流式一遍；`--ram-budget 24gb` 仅多钉 28 块（tier1:38）且未加速；`--ram-budget 4gb`（tier1:2）仍可完成单步渲染。
+- 瓶颈：持续渲染时 GPU 因 89–90 ℃ 触发 SW thermal slowdown，SM 时钟由 1590 MHz 降到 210 MHz；冷态单步 DiT 66.1 s，热平衡后 165–187 s。属整机散热限制，与代码改动无关。Nsight Systems 在无管理员权限时因 DxgKrnl ETW 无法启动，本次未取得 CUPTI 跟踪。
+
 ## 支持范围
 
 使用现有的 MAGI-2 推理入口。加载器根据每个专家矩阵的 `.comfy_quant` 自动识别 `qtip_tcq_2bit`，无需额外开关。仅支持 512 和 2048 两种行宽、64 列一组、ConvRot 256、L/S/V/R 为 10/64/2/2、全局 F32[1024,2] 码本。每一层的 W_gate_up 和 W_down 必须都用 QTIP，稠密层可以保留 W4A8。混合专家层、QTIP 1.5 和 EntroPack 未接入。
