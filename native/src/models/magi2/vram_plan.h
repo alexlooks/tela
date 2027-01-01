@@ -89,6 +89,11 @@ struct SamplerArenaSpec {
   float cfg_scale = 1.0f;
   model::GuidanceConfig guidance{};
   plan::StepCache step_cache = plan::StepCache::off;
+  int steps = plan::k_min_skip_steps;
+
+  constexpr bool check_finite() const noexcept {
+    return step_cache == plan::StepCache::tea || step_cache == plan::StepCache::taylor;
+  }
 };
 
 struct SamplerArenaLayout {
@@ -132,8 +137,9 @@ inline SamplerArenaLayout plan_sampler_arena(const SamplerArenaSpec& s) {
   const bool need_hist2 = hist_count > 1;
   const bool need_sub = model::stage_count(s.sampler) > 1;
   const bool need_g_scratch = need_cfg || need_slg;
-  const bool use_tea = (s.step_cache == plan::StepCache::tea);
-  const bool use_taylor = (s.step_cache == plan::StepCache::taylor);
+  const auto cache = plan::step_cache_for_steps(s.step_cache, s.steps);
+  const bool use_tea = (cache == plan::StepCache::tea);
+  const bool use_taylor = (cache == plan::StepCache::taylor);
   const bool step_cache_active = use_tea || use_taylor;
 
   const std::size_t vb = checked::mul(s.vid_elems, sizeof(float));
@@ -172,7 +178,7 @@ inline SamplerArenaLayout plan_sampler_arena(const SamplerArenaSpec& s) {
   out.sc_prev2_v = use_taylor ? take(vb) : 0u;
   out.sc_prev2_a = use_taylor ? take(ab) : 0u;
   out.sc_sums = step_cache_active ? take(4u * sizeof(double)) : 0u;
-  out.sc_bad_flag = step_cache_active ? take(sizeof(std::int32_t)) : 0u;
+  out.sc_bad_flag = s.check_finite() ? take(sizeof(std::int32_t)) : 0u;
   out.total_bytes = checked::round_up(off, k_vram_align_bytes);
   return out;
 }

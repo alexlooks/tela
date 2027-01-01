@@ -2,6 +2,10 @@
 
 基于 Tela 7e02bfb。原生 MAGI-2 加载器与 MoE 已接入 QTIP-2。此目录提供独立构建的验证工具。当前工作区采用 Git 稀疏检出，只取本轮开发依赖。需要构建完整 Tela 时先在仓库根目录运行 `git sparse-checkout disable`，该操作需要联网。
 
+## 第一阶段性能验证
+
+[Windows WorkBuddy 执行清单](WORKBUDDY.md) 包含 DMD2 四步和六步对照、缓存测试、低显存回归、Nsight Systems 及磁盘跟踪。使用 `phase1.py` 生成同种子测试。QTIP 解包改用四字节合并写入，压缩槽位在解包完成后可供异步上传复用。未修改默认步数或缓存策略，实机速度和画质待测。
+
 ## 支持范围
 
 使用现有的 MAGI-2 推理入口。加载器根据每个专家矩阵的 `.comfy_quant` 自动识别 `qtip_tcq_2bit`，无需额外开关。仅支持 512 和 2048 两种行宽、64 列一组、ConvRot 256、L/S/V/R 为 10/64/2/2、全局 F32[1024,2] 码本。每一层的 W_gate_up 和 W_down 必须都用 QTIP，稠密层可以保留 W4A8。混合专家层、QTIP 1.5 和 EntroPack 未接入。
@@ -70,4 +74,4 @@ compute-sanitizer --tool memcheck --error-exitcode 1 ./build-native/test_magi2_d
 
 ## 本机验证边界
 
-Mac arm64 已验证 CPU 测试、真实样本及基于真实文件头和抽样量化描述生成的稀疏测试文件。稀疏文件中仅填入量化描述与上述样本，其余权重未下载。普通构建及 ASan/UBSan 构建均通过 5 项测试和文件样本比对。用 LLVM 22 和 CUDA 12.8 头文件交叉编译了 sm_86、sm_89、sm_120 的解码和 MoE PTX，再用 NVIDIA ptxas 12.8.93 汇编为六个 cubin。C++ 调用端通过语法检查。尚未用 NVCC 链接、在 NVIDIA 设备执行、测量显存峰值或完整生成音视频。
+Mac arm64 已验证 CPU 测试、真实样本及基于真实文件头和抽样量化描述生成的稀疏测试文件。稀疏文件中仅填入量化描述与上述样本，其余权重未下载。普通构建及 ASan/UBSan 构建均通过 6 项测试（含 Python 脚本测试）和文件样本比对。用 LLVM 22 和 CUDA 12.8 头文件交叉编译了 sm_86、sm_89、sm_120 的解码和 MoE PTX，再用 NVIDIA ptxas 12.8.93 汇编为六个 cubin。C++ 调用端通过语法检查。尚未用 NVCC 链接、在 NVIDIA 设备执行、测量显存峰值或完整生成音视频。

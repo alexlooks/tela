@@ -737,6 +737,8 @@ void PinnedUploader::SlicePool::stop_all() noexcept {
 
 void PinnedUploader::SlicePool::run(const Job& j) {
   if (j.bytes == 0) return;
+  const perf::Range transfer(j.kind == JobKind::read_direct ? "tela.io.direct" :
+                             j.kind == JobKind::read_cached ? "tela.io.cached" : "tela.io.mapped");
   int active_threads = threads;
   if (j.kind == JobKind::read_direct) {
     if (!os::prefers_parallel_direct()) {

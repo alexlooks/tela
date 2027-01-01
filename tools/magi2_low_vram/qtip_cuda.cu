@@ -32,6 +32,9 @@ void verify(int cols) {
   for (int i = 0; i < rows * stride; ++i) data.ptr[i] = (i * 37 + i / stride) & 255;
   for (int i = 0; i < rows * cols / 64; ++i) rel.ptr[i] = (i % 127) | ((i & 1) << 7);
   std::fill_n(rel.ptr, cols / 64, 0);
+  if (tela::magi2::qtip::unpack_i8(data.ptr, rel.ptr, lut.ptr, channel.ptr, 1, cols, output.ptr + 1,
+                                   scale.ptr, nullptr) != cudaErrorInvalidValue)
+    throw std::runtime_error("misaligned QTIP store accepted");
   checked(tela::magi2::qtip::unpack_i8(data.ptr, rel.ptr, lut.ptr, channel.ptr, rows, cols, output.ptr, scale.ptr,
                                        nullptr));
   checked(cudaDeviceSynchronize());

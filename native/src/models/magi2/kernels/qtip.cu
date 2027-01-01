@@ -44,9 +44,11 @@ __global__ void unpack_rows(const std::uint8_t* codes, const std::uint8_t* relat
   if (tid == 0) scales[row] = step * channels[row];
 #pragma unroll
   for (int n = 0; n < count; ++n) {
-    const std::size_t offset = row * Cols + (n * threads + tid) * 4;
-#pragma unroll
-    for (int k = 0; k < 4; ++k) output[offset + k] = static_cast<std::int8_t>(__float2int_rn(values[n][k] / step));
+    const char4 packed = make_char4(static_cast<signed char>(__float2int_rn(values[n][0] / step)),
+                                    static_cast<signed char>(__float2int_rn(values[n][1] / step)),
+                                    static_cast<signed char>(__float2int_rn(values[n][2] / step)),
+                                    static_cast<signed char>(__float2int_rn(values[n][3] / step)));
+    reinterpret_cast<char4*>(output)[row * stride + n * threads + tid] = packed;
   }
 }
 
@@ -57,6 +59,7 @@ cudaError_t unpack_i8(const std::uint8_t* codes, const std::uint8_t* relative, c
                       cudaStream_t stream) {
   if (!codes || !relative || !table || !channels || !output || !scales || !rows || rows > 0x7fffffff)
     return cudaErrorInvalidValue;
+  if (reinterpret_cast<std::uintptr_t>(output) % alignof(char4)) return cudaErrorInvalidValue;
   const unsigned grid = static_cast<unsigned>(rows);
   if (cols == 512)
     unpack_rows<512><<<grid, 128, 0, stream>>>(codes, relative, table, channels, output, scales);

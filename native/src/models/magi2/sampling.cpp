@@ -59,20 +59,23 @@ void run_sampling_loop(const SamplingRequest& req, Arena& scratch_arena,
              "magi2 sampler: resume is unsupported for 2-history samplers (unipc)");
   const bool need_sub = model::stage_count(sampler) > 1;
   const bool need_g_scratch = need_cfg || need_slg;
-  const bool use_tea = (req.step_cache.step_cache == plan::StepCache::tea);
-  const bool use_taylor = (req.step_cache.step_cache == plan::StepCache::taylor);
+  const auto cache = plan::step_cache_for_steps(req.step_cache.step_cache, steps);
+  const bool use_tea = (cache == plan::StepCache::tea);
+  const bool use_taylor = (cache == plan::StepCache::taylor);
   const bool step_cache_active = use_tea || use_taylor;
 
   const std::size_t vb = vid_elems * sizeof(float);
   const std::size_t ab = aud_elems * sizeof(float);
-  const SamplerArenaLayout lay = plan_sampler_arena(SamplerArenaSpec{
+  const SamplerArenaSpec spec{
       .vid_elems = vid_elems,
       .aud_elems = aud_elems,
       .sampler = sampler,
       .cfg_scale = req.cfg_scale,
       .guidance = gcfg,
       .step_cache = req.step_cache.step_cache,
-  });
+      .steps = steps,
+  };
+  const SamplerArenaLayout lay = plan_sampler_arena(spec);
   scratch_arena.ensure(lay.total_bytes);
 
   auto ptr_f32 = [&](std::size_t at, std::size_t bytes) -> float* {
@@ -99,7 +102,7 @@ void run_sampling_loop(const SamplingRequest& req, Arena& scratch_arena,
   auto* sc_prev2_v = use_taylor ? ptr_f32(lay.sc_prev2_v, vb) : nullptr;
   auto* sc_prev2_a = use_taylor ? ptr_f32(lay.sc_prev2_a, ab) : nullptr;
   auto* sc_sums_dev = step_cache_active ? reinterpret_cast<double*>(scratch_arena.at(lay.sc_sums)) : nullptr;
-  auto* sc_bad_dev = step_cache_active ? reinterpret_cast<std::int32_t*>(scratch_arena.at(lay.sc_bad_flag)) : nullptr;
+  auto* sc_bad_dev = spec.check_finite() ? reinterpret_cast<std::int32_t*>(scratch_arena.at(lay.sc_bad_flag)) : nullptr;
 
   model::guidance::Workspace ws_v{};
   model::guidance::Workspace ws_a{};
@@ -254,7 +257,7 @@ void run_sampling_loop(const SamplingRequest& req, Arena& scratch_arena,
   };
 
   std::unique_ptr<Pinned> sc_stage_pin;
-  if (step_cache_active) sc_stage_pin = try_pin(k_vram_align_bytes, os::host_pin_headroom_bytes());
+  if (spec.check_finite()) sc_stage_pin = try_pin(k_vram_align_bytes, os::host_pin_headroom_bytes());
   const bool sc_check_audio = audio_active_for_guidance;
   bool sc_have_prev = false;
   bool sc_have_prev2 = false;
@@ -278,6 +281,9 @@ void run_sampling_loop(const SamplingRequest& req, Arena& scratch_arena,
     hist_len = 1;
   }
 
+  if (step_cache_active) {
+    log("step_cache", std::format("action=enabled mode={} steps={}", use_tea ? "tea" : "taylor", steps));
+  }
   for (int step = req.start_step; step < steps; ++step) {
     check_cancel();
     const auto ts0 = std::chrono::steady_clock::now();
@@ -318,11 +324,13 @@ void run_sampling_loop(const SamplingRequest& req, Arena& scratch_arena,
       first_eval = false;
       sc_consec_skips = 0;
 
-      if (step_cache_active) {
+      if (spec.check_finite()) {
         CUDA_CHECK(cudaMemsetAsync(sc_bad_dev, 0, sizeof(std::int32_t), stream));
         tela::magi2::ops::check_all_finite_f32(d_x0_v, vid_elems, sc_bad_dev, stream);
         if (aud_elems > 0u) tela::magi2::ops::check_all_finite_f32(d_x0_a, aud_elems, sc_bad_dev, stream);
         sc_pending_finite = true;
+      }
+      if (step_cache_active) {
         if (sc_have_prev) {
           plan::rel_l1_accum_gpu(d_x0_v, sc_prev_v, vid_elems, sc_sums_dev, stream);
           if (sc_check_audio) {

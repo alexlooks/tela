@@ -31,6 +31,12 @@ inline constexpr std::size_t k_variant_count = static_cast<std::size_t>(Variant:
 static_assert(k_variant_count == 2 && static_cast<std::size_t>(Variant::dense) == 0);
 
 enum class StepCache : std::uint8_t { off, reuse, tea, taylor, liteca };
+inline constexpr int k_min_skip_steps = 5;
+constexpr StepCache step_cache_for_steps(StepCache mode, int steps) noexcept {
+  if (steps < k_min_skip_steps && (mode == StepCache::tea || mode == StepCache::taylor)) return StepCache::off;
+  return mode;
+}
+
 inline constexpr std::size_t k_step_cache_count = static_cast<std::size_t>(StepCache::liteca) + 1;
 static_assert(k_step_cache_count == 5 && static_cast<std::size_t>(StepCache::off) == 0);
 

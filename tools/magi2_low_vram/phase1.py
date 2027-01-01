@@ -1,0 +1,134 @@
+"""Run matched MAGI-2 DMD2 renders and summarize optional Nsight Systems traces."""
+
+import argparse
+import json
+from pathlib import Path
+import re
+import sqlite3
+import subprocess
+import time
+
+CASES = {"6-off": (6, "off"), "4-off": (4, "off"), "6-tea": (6, "tea"),
+         "6-taylor": (6, "taylor"), "4-reuse": (4, "reuse")}
+OWNED = {"--seed", "--steps", "--lora", "--knots", "--resume", "--stop-after-step",
+         "--output", "-o", "--decode", "--denoise", "--step-cache", "--reuse",
+         "--reuse-blocks", "--reuse-schedule", "--resume-step", "--ref-cache", "--step-cache-thresh", "--step-cache-alpha"}
+
+
+def render_args(base, case, seed, lora, video):
+    if not base or base[0] != "render" or seed <= 0:
+        raise ValueError("expected render arguments and a positive seed")
+    for arg in base:
+        if arg.split("=", 1)[0] in OWNED:
+            raise ValueError(f"remove conflicting option from base render: {arg}")
+    steps, cache = CASES[case]
+    return [*base, "--seed", str(seed), "--steps", str(steps), "--lora", f"{lora}:1.0",
+            "--step-cache", cache, "-o", str(video)]
+
+
+def metrics(log, case):
+    lines = [line for line in log.splitlines() if "[tela:perf]" in line and " dit=" in line]
+    if not lines:
+        raise ValueError("missing Tela render timings")
+    fields = dict(re.findall(r"(\w+)=([^\s]+)", lines[-1]))
+    steps, cache = CASES[case]
+    if fields.get("magi2_steps") != str(steps) or fields.get("magi2_loras") != "1":
+        raise ValueError("verify phase-1 binary, schedule and LoRA count")
+    result = {k + "_s": float(fields[k].removesuffix("s")) for k in ("enc", "dit", "vae", "total")}
+    result.update(qtip=fields["magi2_qtip"] == "1", peak_vram=fields.get("peak_vram"),
+                  tiers=fields.get("tiers"))
+    if cache in ("tea", "taylor"):
+        result["cache_enabled"] = f"action=enabled mode={cache} steps={steps}" in log
+        events = re.findall(r"mode=" + cache + r" action=(compute|skip|forecast)\b", log)
+        result["cache_hits"] = sum(e != "compute" for e in events) if result["cache_enabled"] else None
+    return result
+
+
+def trace_metrics(path):
+    db = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
+    try:
+        size, ns = db.execute("""
+            SELECT sum(bytes), sum(end-start) FROM CUPTI_ACTIVITY_KIND_MEMCPY
+            WHERE copyKind=1 AND end>=start
+        """).fetchone()
+        if ns is None:
+            raise ValueError("trace contains no CUDA HtoD events")
+        stats = {"h2d_bytes": size, "h2d_sum_s": ns / 1e9}
+        tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if "NVTX_EVENTS" in tables:
+            for name, duration in db.execute("""
+                SELECT text, sum(end-start) FROM NVTX_EVENTS
+                WHERE text IN ('tela.io.direct','tela.io.cached','tela.io.mapped') AND end>=start
+                GROUP BY text
+            """):
+                stats[name + "_sum_s"] = duration / 1e9
+        if {"CUPTI_ACTIVITY_KIND_KERNEL", "StringIds"} <= tables:
+            value = db.execute("""
+                SELECT sum(k.end-k.start) FROM CUPTI_ACTIVITY_KIND_KERNEL k
+                JOIN StringIds s ON s.id=k.demangledName
+                WHERE s.value LIKE '%qtip%unpack_rows%'
+            """).fetchone()[0]
+            if value is not None:
+                stats["qtip_unpack_sum_s"] = value / 1e9
+        return stats
+    finally:
+        db.close()
+
+
+def run_case(args, base, case, repeat):
+    prefix = args.out / f"{case}-{repeat}"
+    video = prefix.with_suffix(".mp4")
+    cmd = [args.tela, *render_args(base, case, args.seed, args.dmd2, video)]
+    if args.trace:
+        cmd = ["nsys", "profile", "--trace=cuda,nvtx", "--sample=none", "-o", str(prefix), *cmd]
+    print(subprocess.list2cmdline(cmd), flush=True)
+    if args.dry_run:
+        return
+    log = prefix.with_suffix(".log")
+    start = time.monotonic()
+    with log.open("xb") as stream:
+        subprocess.run(cmd, stdout=stream, stderr=subprocess.STDOUT, check=True)
+    elapsed = time.monotonic() - start
+    if not video.is_file() or not video.stat().st_size:
+        raise ValueError(f"missing video: {video}")
+    row = metrics(log.read_text(encoding="utf-8", errors="replace"), case)
+    if case in ("6-tea", "6-taylor") and not row["cache_enabled"]:
+        print("WARNING: no active cache confirmed. Check sampler, windows and log verbosity.")
+    row.update(case=case, repeat=repeat, seed=args.seed, wall_s=elapsed, profiled=args.trace)
+    if args.trace:
+        db = prefix.with_suffix(".sqlite")
+        subprocess.run(["nsys", "export", "--type=sqlite", "-o", str(db),
+                        str(prefix.with_suffix(".nsys-rep"))], check=True)
+        row.update(trace_metrics(db))
+    print(json.dumps(row), flush=True)
+    with (args.out / "results.jsonl").open("a", encoding="utf-8") as results:
+        print(json.dumps(row), file=results)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--tela", default="tela")
+    parser.add_argument("--dmd2", type=Path, required=True)
+    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--repeat", type=int, default=1)
+    parser.add_argument("--cases", nargs="+", choices=CASES, default=list(CASES)[:4])
+    parser.add_argument("--trace", action="store_true")
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("base", nargs=argparse.REMAINDER)
+    args = parser.parse_args()
+    base = args.base[1:] if args.base[:1] == ["--"] else args.base
+    if args.repeat < 1 or len(set(args.cases)) != len(args.cases):
+        parser.error("repeat must be positive and cases unique")
+    render_args(base, args.cases[0], args.seed, args.dmd2, "check.mp4")
+    if not args.dry_run:
+        if not args.dmd2.is_file():
+            parser.error("missing DMD2 weights")
+        args.out.mkdir(parents=True, exist_ok=False)
+    for i in range(args.repeat):
+        for case in (args.cases if i % 2 == 0 else reversed(args.cases)):
+            run_case(args, base, case, i + 1)
+
+
+if __name__ == "__main__":
+    main()

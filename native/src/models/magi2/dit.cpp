@@ -1650,6 +1650,10 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
                     down_scales.data, stream));
                 asym.w13_s_channel = up_scales.data;
                 asym.w2_s_channel = down_scales.data;
+                asym.w13_codes = asym.w13_s_rel = asym.w2_codes = asym.w2_s_rel = nullptr;
+                asym.w13_codebook = asym.w2_codebook = nullptr;
+                l13.release();
+                if (p2 != p13) l2.release();
               }
             } else if (!measuring) {
               if (hoist_w13) {
@@ -1775,8 +1779,10 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
                 }
               }
             }
-            l13.release();
-            if (p2 != p13) l2.release();
+            if (!qtip) {
+              l13.release();
+              if (p2 != p13) l2.release();
+            }
           }
         }
         if (!measuring) {

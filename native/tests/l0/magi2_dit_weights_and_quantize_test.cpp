@@ -1199,6 +1199,8 @@ void test_preunpacked_moe(DitWeights& w, const Config& cfg, cudaStream_t stream,
         down_rows, shape.inter, reinterpret_cast<std::int8_t*>(d_w2_i8.at(0)), down, stream));
     a.w13_s_channel = up;
     a.w2_s_channel = down;
+    a.w13_codes = a.w13_s_rel = a.w2_codes = a.w2_s_rel = nullptr;
+    a.w13_codebook = a.w2_codebook = nullptr;
   } else {
     kernels::moe::unpack_up_asym_w4a8(a, shape, reinterpret_cast<std::int8_t*>(d_w13_i8.at(0)), stream);
     kernels::moe::unpack_down_asym_w4a8(a, shape, reinterpret_cast<std::int8_t*>(d_w2_i8.at(0)), stream);

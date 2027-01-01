@@ -1211,6 +1211,13 @@ class Magi2Pipeline final : public engine::Pipeline {
     const int qkv_chunk_rows = resolve_qkv_chunk_rows(eff_attention, 0);
     const Schedule sched = build_schedule(req.steps, extras_.knots, req.shift, req.audio_shift, extras_.denoise);
     const int eff_steps = static_cast<int>(sched.video_ts.size()) - 1;
+    perf::state().set_field("magi2_steps", std::to_string(eff_steps));
+    perf::state().set_field("magi2_loras", std::to_string(loras_.size()));
+    perf::state().set_field("magi2_qtip", probed_quant_.moe_w13_format == WeightFormat::qtip_tcq_2bit ? "1" : "0");
+    const auto cache_mode = plan::step_cache_for_steps(eff_attention.step_cache, eff_steps);
+    if (cache_mode != eff_attention.step_cache) {
+      log("step_cache", std::format("action=disabled reason=short_schedule steps={}", eff_steps));
+    }
     const window::Quantum win_q = window_quantum(static_cast<double>(req.fps));
     const window::Schedule win_sched =
         window::resolve_schedule(extras_.window_blend, win_q, eff_steps, has_dub || has_canvas);
@@ -1319,6 +1326,7 @@ class Magi2Pipeline final : public engine::Pipeline {
           .cfg_scale = eff_cfg_scale,
           .guidance = extras_.guidance,
           .step_cache = cand_sc,
+          .steps = eff_steps,
       });
       const std::size_t hessian_est =
           (!is_windowed_cand && !capture_hessians_.empty()) ? HessianCapture::required_vram_bytes(cfg_) : 0u;
@@ -1504,6 +1512,7 @@ class Magi2Pipeline final : public engine::Pipeline {
           .cfg_scale = eff_cfg_scale,
           .guidance = extras_.guidance,
           .step_cache = (win_sched.seq_steps == eff_steps) ? eff_attention.step_cache : plan::StepCache::off,
+          .steps = eff_steps,
       });
       const VramPlan win_vp = dit_.make_vram_plan(
           win_wl, checked::add(plan_step_arena(win_step_spec).total_bytes, win_sampler_b), vram_mapped_bytes(),
@@ -1771,6 +1780,7 @@ class Magi2Pipeline final : public engine::Pipeline {
         .cfg_scale = eff_cfg_scale,
         .guidance = extras_.guidance,
         .step_cache = capture_hessians_.empty() ? eff_attention.step_cache : plan::StepCache::off,
+        .steps = eff_steps,
     });
     const std::size_t hessian_vram = capture_hessians_.empty() ? 0u : HessianCapture::required_vram_bytes(cfg_);
 

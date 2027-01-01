@@ -44,6 +44,21 @@ void boundaries(m::VramPlanInput in) {
 }
 
 int main(int argc, char** argv) try {
+  using tela::plan::StepCache;
+  using tela::plan::step_cache_for_steps;
+  static_assert(step_cache_for_steps(StepCache::reuse, 4) == StepCache::reuse);
+  m::SamplerArenaSpec spec{.vid_elems = 65536, .aud_elems = 4096};
+  const auto baseline = m::sampler_arena_bytes(spec);
+  for (auto mode : {StepCache::tea, StepCache::taylor}) {
+    spec.step_cache = mode;
+    spec.steps = 4;
+    const auto short_run = m::plan_sampler_arena(spec);
+    require(short_run.sc_prev_v == 0 && short_run.sc_prev_a == 0 && short_run.sc_prev2_v == 0 &&
+            short_run.sc_prev2_a == 0 && short_run.sc_sums == 0 && short_run.sc_bad_flag != 0);
+    spec.steps = 5;
+    require(short_run.total_bytes >= baseline && m::sampler_arena_bytes(spec) > short_run.total_bytes);
+    require(step_cache_for_steps(mode, 6) == mode);
+  }
   const bool qtip = argc == 2 && std::string_view(argv[1]) == "--qtip";
   const bool suite = argc == 1 || qtip;
   if (!suite && argc != 8)
