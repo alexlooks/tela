@@ -117,6 +117,8 @@ struct FamilyExtras {
   bool has_explicit_fps = false;
   bool has_explicit_seconds = false;
   bool enable_tier1 = true;
+  bool moe_profile = false;
+  bool qtip_selective = false;
   plan::Settings attention{};
   int window_frames = 0;
   int window_overlap = 0;

@@ -782,6 +782,8 @@ GraphKey Dit::make_graph_key(const ForwardInput& in, cudaStream_t stream) const 
     }
   }
   k.spark_enabled = in.spark_enabled;
+  k.expert_masks_ptr = reinterpret_cast<std::uintptr_t>(in.expert_masks);
+  k.qtip_selective = in.qtip_selective;
   k.spark_topk = in.spark_enabled ? in.spark_topk : 0.0f;
   k.spark_perm_ptr = in.spark_enabled ? reinterpret_cast<std::uintptr_t>(spark_perm_arena_.at(0)) : 0u;
   k.qkv_chunk = in.qkv_chunk;
@@ -1559,6 +1561,13 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
           }
         }
 
+        const int mask_words = (n_exp + 31) / 32;
+        auto* masks = in.expert_masks ? in.expert_masks + std::size_t(l) * cfg.moe_heads * mask_words : nullptr;
+        if (!measuring && masks) {
+          CUDA_CHECK(tela::magi2::qtip::mark_experts(router_idx_all.data, cfg.moe_heads, eff_s * top_k,
+                                                      n_exp, masks, stream));
+        }
+
         const int merge_piece = split_mlp ? lp.mlp_piece : lp.attn_piece;
         PiecePin& merge_lease = split_mlp ? mlp_lease : attn_lease;
         const bool skel_streamed = (weights_.resident_ptr(merge_piece) == nullptr);
@@ -1640,14 +1649,15 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
               const auto up_scales = c.alloc<float>(n_exp, 2 * e_inter);
               const auto down_scales = c.alloc<float>(n_exp, d_head);
               if (!measuring) {
+                const auto* mask = in.qtip_selective && masks ? masks + h * mask_words : nullptr;
                 CUDA_CHECK(tela::magi2::qtip::unpack_i8(
                     asym.w13_codes, asym.w13_s_rel, asym.w13_codebook, asym.w13_s_channel,
                     std::size_t(n_exp) * 2 * e_inter, d_head, static_cast<std::int8_t*>(w13_hoist.data),
-                    up_scales.data, stream));
+                    up_scales.data, stream, mask, 2 * e_inter));
                 CUDA_CHECK(tela::magi2::qtip::unpack_i8(
                     asym.w2_codes, asym.w2_s_rel, asym.w2_codebook, asym.w2_s_channel,
                     std::size_t(n_exp) * d_head, e_inter, static_cast<std::int8_t*>(w2_hoist.data),
-                    down_scales.data, stream));
+                    down_scales.data, stream, mask, d_head));
                 asym.w13_s_channel = up_scales.data;
                 asym.w2_s_channel = down_scales.data;
                 asym.w13_codes = asym.w13_s_rel = asym.w2_codes = asym.w2_s_rel = nullptr;
@@ -1911,6 +1921,7 @@ void Dit::forward(const ForwardInput& in, cudaStream_t stream) {
   const bool use_spark =
       in.spark_enabled && in.spark_topk > 0.0f && in.spark_topk < 1.0f &&
       resolve_spark_path(attn_dev_, spark_path_, in.valid_rows, cfg.q_heads, cfg.kv_heads, true).has_value();
+  if (in.spark_resolved) *in.spark_resolved = use_spark;
   if (use_spark) {
     ensure_spark_perm(spark_sparse_rows(in.valid_rows, in.sizes, in.main_video_rows), stream);
   }

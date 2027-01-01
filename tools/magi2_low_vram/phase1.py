@@ -5,11 +5,19 @@ import json
 from pathlib import Path
 import re
 import sqlite3
+import statistics
 import subprocess
 import time
 
+from routes import analyze
+
 CASES = {"6-off": (6, "off"), "4-off": (4, "off"), "6-tea": (6, "tea"),
          "6-taylor": (6, "taylor"), "4-reuse": (4, "reuse")}
+SWEEP = {"6-dense": [], "6-select": ["--qtip-selective", "on"], "6-routes": ["--moe-profile", "on"]}
+for percent in (50, 30, 20, 10):
+    SWEEP[f"6-spark{percent}"] = ["--spark-topk", str(percent / 100),
+                                  "--spark-warmup", "0.33" if percent >= 30 else "0.17"]
+CASES.update(dict.fromkeys(SWEEP, (6, "off")))
 OWNED = {"--seed", "--steps", "--lora", "--knots", "--resume", "--stop-after-step",
          "--output", "-o", "--decode", "--denoise", "--step-cache", "--reuse",
          "--reuse-blocks", "--reuse-schedule", "--resume-step", "--ref-cache", "--step-cache-thresh", "--step-cache-alpha"}
@@ -22,7 +30,12 @@ def render_args(base, case, seed, lora, video):
         if arg.split("=", 1)[0] in OWNED:
             raise ValueError(f"remove conflicting option from base render: {arg}")
     steps, cache = CASES[case]
-    return [*base, "--seed", str(seed), "--steps", str(steps), "--lora", f"{lora}:1.0",
+    extra = []
+    if case in SWEEP:
+        if any(a.startswith(("--spark", "--qtip-selective", "--moe-profile")) for a in base):
+            raise ValueError("remove Spark and route flags for controlled sweeps")
+        extra = ["--spark", "on" if "spark" in case else "off", *SWEEP[case]]
+    return [*base, *extra, "--seed", str(seed), "--steps", str(steps), "--lora", f"{lora}:1.0",
             "--step-cache", cache, "-o", str(video)]
 
 
@@ -41,6 +54,15 @@ def metrics(log, case):
         result["cache_enabled"] = f"action=enabled mode={cache} steps={steps}" in log
         events = re.findall(r"mode=" + cache + r" action=(compute|skip|forecast)\b", log)
         result["cache_hits"] = sum(e != "compute" for e in events) if result["cache_enabled"] else None
+    if case in SWEEP:
+        active, total = map(int, fields["magi2_spark"].split("/"))
+        if not 0 <= active <= total or total != steps or (active and "spark" not in case):
+            raise ValueError("expected one forward per step and requested attention mode")
+        if fields["qtip_selective"] != str(int(case == "6-select")):
+            raise ValueError("unexpected selective unpack state")
+        if case == "6-routes":
+            result["routes"] = analyze(log.splitlines(), [])["total"]
+        result.update(spark_forwards=active, selective=case == "6-select")
     return result
 
 
@@ -103,6 +125,7 @@ def run_case(args, base, case, repeat):
     print(json.dumps(row), flush=True)
     with (args.out / "results.jsonl").open("a", encoding="utf-8") as results:
         print(json.dumps(row), file=results)
+    return row
 
 
 def main():
@@ -120,14 +143,24 @@ def main():
     base = args.base[1:] if args.base[:1] == ["--"] else args.base
     if args.repeat < 1 or len(set(args.cases)) != len(args.cases):
         parser.error("repeat must be positive and cases unique")
-    render_args(base, args.cases[0], args.seed, args.dmd2, "check.mp4")
+    for case in args.cases:
+        render_args(base, case, args.seed, args.dmd2, "check.mp4")
     if not args.dry_run:
         if not args.dmd2.is_file():
             parser.error("missing DMD2 weights")
         args.out.mkdir(parents=True, exist_ok=False)
+    times = {case: [] for case in args.cases}
     for i in range(args.repeat):
         for case in (args.cases if i % 2 == 0 else reversed(args.cases)):
-            run_case(args, base, case, i + 1)
+            row = run_case(args, base, case, i + 1)
+            if row and case in SWEEP and case != "6-routes" and not args.trace:
+                if "spark" in case and not row["spark_forwards"]:
+                    print(f"WARNING: {case} inactive, excluded from ranking")
+                else:
+                    times[case].append(row["dit_s"])
+    ranking = sorted((statistics.median(v), k) for k, v in times.items() if len(v) == args.repeat)
+    if ranking:
+        print(json.dumps({"median_dit_seconds": ranking}))
 
 
 if __name__ == "__main__":

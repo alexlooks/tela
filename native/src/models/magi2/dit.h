@@ -50,6 +50,9 @@ struct ForwardInput {
   int fps_mode = 0;
   float sigma = 1.0f;
   bool spark_enabled = false;
+  bool* spark_resolved = nullptr;
+  std::uint32_t* expert_masks = nullptr;
+  bool qtip_selective = false;
   float spark_topk = 0.25f;
   int qkv_chunk = 0;
   const plan::Settings* plan_settings = nullptr;
@@ -86,6 +89,8 @@ struct GraphKey {
   bool spark_enabled = false;
   float spark_topk = 0.0f;
   std::uintptr_t spark_perm_ptr = 0;
+  std::uintptr_t expert_masks_ptr = 0;
+  bool qtip_selective = false;
   int qkv_chunk = 0;
   int active_rows = 0;
   attn::Reuse reuse_mode = attn::Reuse::none;

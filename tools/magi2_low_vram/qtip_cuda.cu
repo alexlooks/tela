@@ -32,8 +32,8 @@ void verify(int cols) {
   for (int i = 0; i < rows * stride; ++i) data.ptr[i] = (i * 37 + i / stride) & 255;
   for (int i = 0; i < rows * cols / 64; ++i) rel.ptr[i] = (i % 127) | ((i & 1) << 7);
   std::fill_n(rel.ptr, cols / 64, 0);
-  if (tela::magi2::qtip::unpack_i8(data.ptr, rel.ptr, lut.ptr, channel.ptr, 1, cols, output.ptr + 1,
-                                   scale.ptr, nullptr) != cudaErrorInvalidValue)
+  if (tela::magi2::qtip::unpack_i8(data.ptr, rel.ptr, lut.ptr, channel.ptr, 1, cols, output.ptr + 1, scale.ptr,
+                                   nullptr) != cudaErrorInvalidValue)
     throw std::runtime_error("misaligned QTIP store accepted");
   checked(tela::magi2::qtip::unpack_i8(data.ptr, rel.ptr, lut.ptr, channel.ptr, rows, cols, output.ptr, scale.ptr,
                                        nullptr));
@@ -49,6 +49,38 @@ void verify(int cols) {
     for (int j = 0; j < cols; ++j)
       if (output.ptr[i * cols + j] != std::nearbyint(reference[j] / step))
         throw std::runtime_error("CUDA QTIP INT8 mismatch");
+  }
+  const std::vector<float> scales(scale.ptr, scale.ptr + rows);
+  const std::vector<std::int8_t> full(output.ptr, output.ptr + rows * cols);
+  Buffer<std::int8_t> x(cols);
+  Buffer<std::int32_t> dots(rows), routes(2 * 513);
+  Buffer<std::uint32_t> masks(16);
+  std::fill_n(masks.ptr, 16, 0);
+  for (int j = 0; j < cols; ++j) x.ptr[j] = (j * 73) % 256 - 128;
+  for (int j = 0; j < 513; ++j) {
+    routes.ptr[j] = j == 512 ? 255 : j == 256 ? 32 : j == 0 ? 0 : 31;
+    routes.ptr[513 + j] = 1;
+  }
+  checked(tela::magi2::qtip::mark_experts(routes.ptr, 2, 513, 256, masks.ptr, nullptr));
+  checked(tela::magi2::qtip::fused_gemv_i8(data.ptr, rel.ptr, lut.ptr, channel.ptr, rows, cols, x.ptr, dots.ptr,
+                                           scale.ptr, nullptr));
+  checked(cudaDeviceSynchronize());
+  for (int i = 0; i < rows; ++i) {
+    int sum = 0;
+    for (int j = 0; j < cols; ++j) sum += full[i * cols + j] * x.ptr[j];
+    if (sum != dots.ptr[i] || scales[i] != scale.ptr[i]) throw std::runtime_error("fused GEMV mismatch");
+    if (((masks.ptr[8 + i / 32] >> (i % 32)) & 1u) != (i == 1)) throw std::runtime_error("head mask mismatch");
+  }
+  std::fill_n(output.ptr, rows * cols, -128);
+  std::fill_n(scale.ptr, rows, -1.f);
+  checked(tela::magi2::qtip::unpack_i8(data.ptr, rel.ptr, lut.ptr, channel.ptr, rows, cols, output.ptr, scale.ptr,
+                                       nullptr, masks.ptr, 1));
+  checked(cudaDeviceSynchronize());
+  for (int i = 0; i < rows; ++i) {
+    const bool hit = i == 0 || i == 31 || i == 32 || i == 255;
+    if (scale.ptr[i] != (hit ? scales[i] : -1.f)) throw std::runtime_error("selective scale mismatch");
+    for (int j = i * cols; j < (i + 1) * cols; ++j)
+      if (output.ptr[j] != (hit ? full[j] : -128)) throw std::runtime_error("selective row mismatch");
   }
   rel.ptr[0] = 127;
   checked(

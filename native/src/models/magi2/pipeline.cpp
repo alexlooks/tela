@@ -76,7 +76,9 @@ using Clock = std::chrono::steady_clock;
 using engine::elapsed_ms;
 using engine::emit_progress;
 
-constexpr std::array<engine::OptionDef, 47> k_family_options = {{
+constexpr std::array<engine::OptionDef, 49> k_family_options = {{
+    {"moe-profile", engine::OptionKind::flag, engine::HttpMode::deny},
+    {"qtip-selective", engine::OptionKind::flag, engine::HttpMode::deny},
     {"video-vae", engine::OptionKind::model_asset, engine::HttpMode::deny, engine::OptionRole::none, "vae"},
     {"turbo-vae", engine::OptionKind::model_asset, engine::HttpMode::deny, engine::OptionRole::none, "vae"},
     {"audio-vae", engine::OptionKind::model_asset, engine::HttpMode::deny, engine::OptionRole::none, "vae"},
@@ -1205,6 +1207,16 @@ class Magi2Pipeline final : public engine::Pipeline {
     }
     const plan::Settings& eff_attention = eff_attn_res.settings;
 
+    const bool track_routes = extras_.moe_profile || extras_.qtip_selective;
+    if (track_routes && (cfg_.moe_experts <= 0 || cfg_.moe_experts > 1024 || cfg_.moe_heads <= 0 ||
+                         cfg_.moe_heads > 65535 || cfg_.moe_first_layer < 0 ||
+                         cfg_.moe_last_layer < cfg_.moe_first_layer || cfg_.moe_last_layer >= cfg_.num_layers))
+      throw parse::ValidationError("magi2: invalid expert, head or layer range for route masks", "moe-profile");
+    if (extras_.qtip_selective && probed_quant_.moe_w13_format != WeightFormat::qtip_tcq_2bit)
+      throw parse::ValidationError("magi2: selective unpack requires QTIP-2 experts", "qtip-selective");
+    const int words = track_routes ? (cfg_.moe_experts + 31) / 32 : 0;
+    const auto mask_count = checked::mul(checked::mul(cfg_.num_layers, cfg_.moe_heads), words);
+    const auto mask_bytes = checked::mul(mask_count, sizeof(std::uint32_t));
     const bool want_spark_any =
         (eff_attention.variant == plan::Variant::spark && eff_attention.topk > 0.0f &&
          eff_attention.topk < 1.0f);
@@ -1314,7 +1326,7 @@ class Magi2Pipeline final : public engine::Pipeline {
           .need_init_clean_vid = !init_clean_vid_h.empty(),
           .need_a_mask = cand_na > 0 && (!clean_aud_h.empty() || (is_windowed_cand && win_sched.seq_steps > 0)),
       });
-      const std::size_t cand_step_b = plan_step_arena(cand_spec).total_bytes;
+      const std::size_t cand_step_b = checked::add(plan_step_arena(cand_spec).total_bytes, mask_bytes);
       const plan::StepCache cand_sc =
           (!is_windowed_cand && capture_hessians_.empty()) || (is_windowed_cand && win_sched.seq_steps == eff_steps)
               ? eff_attention.step_cache
@@ -1349,6 +1361,8 @@ class Magi2Pipeline final : public engine::Pipeline {
     const window::Plan win_plan =
         window::plan(win_q, lat_t, n_audio, 0, extras_.window_frames, extras_.window_overlap, probe_win_fit,
                      window::NoFit{});
+    if (track_routes && win_plan.is_windowed())
+      throw parse::ValidationError("magi2: profiling and selective unpack require a single window", "window");
     validate_window_compat(extras_, eff_cfg_scale, win_plan, win_sched, eff_steps);
     if (win_plan.is_windowed() && !capture_hessians_.empty()) {
       throw parse::ValidationError("magi2: --capture-hessians is not supported with multi-window sampling",
@@ -1773,6 +1787,7 @@ class Magi2Pipeline final : public engine::Pipeline {
         .need_init_prev_aud = has_resumed_prev && aud_elems > 0u && !resumed->prev_x0_audio.empty(),
     });
     const StepArenaLayout lay = plan_step_arena(step_spec);
+    const auto step_bytes = checked::add(lay.total_bytes, mask_bytes);
     const std::size_t sampler_bytes = sampler_arena_bytes(SamplerArenaSpec{
         .vid_elems = vid_elems,
         .aud_elems = aud_elems,
@@ -1803,11 +1818,14 @@ class Magi2Pipeline final : public engine::Pipeline {
           run_budget.host_pin_reserve_bytes, plan::reuse_pin_bytes(reuse_cfg, plan_layout, plan_dims));
     }
     const VramPlan vp = dit_.make_vram_plan(
-        wl, checked::add(checked::add(lay.total_bytes, sampler_bytes), hessian_vram), vram_mapped_bytes(), run_budget);
+        wl, checked::add(checked::add(step_bytes, sampler_bytes), hessian_vram), vram_mapped_bytes(), run_budget);
     prepare_dit(vp, run_budget, restore_ms, stream);
 
     if (plan_resources_.cache) plan::sync(plan_resources_);
-    step_arena_.ensure(lay.total_bytes);
+    step_arena_.ensure(step_bytes);
+    auto* masks = track_routes ? reinterpret_cast<std::uint32_t*>(step_arena_.at(lay.total_bytes)) : nullptr;
+    std::vector<std::uint32_t> host_masks(extras_.moe_profile ? mask_count : 0);
+    int forwards = 0, spark_forwards = 0;
 
     auto* d_vid_lat = reinterpret_cast<float*>(step_arena_.at(lay.vid_lat));
     auto* d_vid_rows = reinterpret_cast<float*>(step_arena_.at(lay.vid_rows));
@@ -2019,7 +2037,25 @@ class Magi2Pipeline final : public engine::Pipeline {
         fwd.plan_resources = &plan_resources_;
         fwd.plan_state = d_plan_state;
       }
+      bool spark_resolved = false;
+      fwd.spark_resolved = &spark_resolved;
+      fwd.expert_masks = masks;
+      fwd.qtip_selective = extras_.qtip_selective;
+      if (masks) CUDA_CHECK(cudaMemsetAsync(masks, 0, mask_bytes, stream));
       dit_.forward(fwd, stream);
+      ++forwards;
+      spark_forwards += spark_resolved ? 1 : 0;
+      if (extras_.moe_profile) {
+        stage.download(host_masks.data(), masks, mask_bytes, stream);
+        for (int layer = cfg_.moe_first_layer; layer <= cfg_.moe_last_layer; ++layer) {
+          std::string bits;
+          const auto start = std::size_t(layer) * cfg_.moe_heads * words;
+          for (int i = 0; i < cfg_.moe_heads * words; ++i)
+            bits += std::format("{:08x}", host_masks[start + i]);
+          log("moe_route", std::format("eval={} step={} layer={} heads={} experts={} masks={}", forwards,
+                                       ev.step + 1, layer, cfg_.moe_heads, cfg_.moe_experts, bits));
+        }
+      }
       tela::magi2::ops::unpatchify_video(d_v_vid_rows, ev.v_vid_out, cfg_.video_in_channels, lat_t, lat_h, lat_w,
                                          cfg_.video_in_channels, stream);
       if (use_ref_aud && aud_elems > 0u) {
@@ -2073,6 +2109,8 @@ class Magi2Pipeline final : public engine::Pipeline {
       log("hessian", std::format("finalized MAGI-2 Hessians in {}", parse::utf8_from_path(capture_hessians_)));
     }
     const double sample_ms = elapsed_ms(t_loop0);
+    perf::state().set_field("magi2_spark", std::format("{}/{}", spark_forwards, forwards));
+    perf::state().set_field("qtip_selective", extras_.qtip_selective ? "1" : "0");
     const PieceSummary dit_ps = dit_.is_loaded() ? dit_.weights().summary() : PieceSummary{};
     std::size_t peak_vram = vram_mapped_bytes();
 

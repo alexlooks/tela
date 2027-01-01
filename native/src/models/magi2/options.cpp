@@ -550,6 +550,10 @@ FamilyExtras parse_extras(const engine::Options& opts, int max_blocks, bool vali
       ex.resolution = std::string(val);
     } else if (key == "aspect-ratio") {
       ex.aspect_ratio = std::string(val);
+    } else if (key == "moe-profile") {
+      ex.moe_profile = parse::toggle(key, val, false);
+    } else if (key == "qtip-selective") {
+      ex.qtip_selective = parse::toggle(key, val, false);
     } else if (key == "tier1") {
       ex.enable_tier1 = parse::toggle("tier1", val);
     } else if (key == "window-frames") {
