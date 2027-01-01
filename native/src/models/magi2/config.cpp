@@ -54,6 +54,10 @@ std::optional<float> parse_global_gain_metadata(const Safetensors& st) {
   return fval;
 }
 
+bool is_qtip_expert(std::string_view prefix) noexcept {
+  return prefix.ends_with(".mlp.moe_mlp.W_gate_up") || prefix.ends_with(".mlp.moe_mlp.W_down");
+}
+
 WeightFormat validate_quant_tensor(const Safetensors& st, std::string_view prefix, int expected_rows,
                                    int expected_cols, int expected_heads, int expected_experts_per_head,
                                    int& convrot_gs_out) {
@@ -63,6 +67,19 @@ WeightFormat validate_quant_tensor(const Safetensors& st, std::string_view prefi
   const bool has_cq = quant::has_comfy_quant(st, prefix);
   const int expected_experts = expected_heads * expected_experts_per_head;
 
+  if (st.has(base + ".weight_codebook_qtip")) {
+    const auto q = quant::parse_comfy_quant(st, prefix);
+    if (!q || q->format != "qtip_tcq_2bit" || !is_qtip_expert(prefix) || expected_experts <= 0 ||
+        q->num_experts != expected_experts || q->trellis != std::array<int, 4>{10, 64, 2, 2} ||
+        q->group_size != 64 || q->convrot_groupsize != 256 || !q->convrot.value_or(true) ||
+        (expected_cols != 512 && expected_cols != 2048) || st.has(base + ".weight_codebook") ||
+        st.has(trellis_key) || st.has(base + ".part_0.qweight") || st.has(base)) {
+      throw std::runtime_error("magi2: invalid QTIP-2 expert format for " + base);
+    }
+    (void)qtip_head(st, prefix, 0, expected_heads, expected_experts_per_head, expected_rows, expected_cols);
+    convrot_gs_out = 256;
+    return WeightFormat::qtip_tcq_2bit;
+  }
   if (st.has(trellis_key)) {
     const TensorView& tr = st.at(trellis_key);
     if (tr.shape.size() != 3 && tr.shape.size() != 4) {
@@ -282,6 +299,25 @@ WeightFormat validate_quant_tensor(const Safetensors& st, std::string_view prefi
 
 }  // namespace
 
+QtipHead qtip_head(const Safetensors& st, std::string_view prefix, int head, int heads,
+                   int experts_per_head, int rows, int cols) {
+  if (head < 0 || head >= heads || experts_per_head <= 0 || rows <= 0 || (cols != 512 && cols != 2048))
+    throw std::runtime_error("magi2: invalid QTIP head dimensions");
+  const std::string base(prefix);
+  const auto experts = std::int64_t(heads) * experts_per_head;
+  const auto per_head = [&](const TensorView& tensor) -> QtipSlice {
+    const auto bytes = tensor.bytes / static_cast<std::size_t>(heads);
+    return {tensor, bytes * static_cast<std::size_t>(head), bytes};
+  };
+  const auto& lut = expect_tensor(st, base + ".weight_codebook_qtip", Dtype::f32, {1024, 2});
+  return {
+      per_head(expect_tensor(st, base + ".weight", Dtype::u8, {experts, rows, cols / 4})),
+      {lut, 0, lut.bytes},
+      per_head(expect_tensor(st, base + ".weight_s_channel", Dtype::f32, {experts, rows})),
+      per_head(expect_tensor(st, base + ".weight_s_rel", Dtype::f8_e4m3, {experts, rows, cols / 64})),
+  };
+}
+
 void validate(const Config& cfg) {
   if (cfg.num_layers <= 0 || cfg.num_layers > 256) {
     throw std::runtime_error("magi2: num_layers out of range");
@@ -475,14 +511,21 @@ void validate_quant_metadata(const Safetensors& st, const Config& cfg, QuantSumm
   qsum.moe_w2_format = qsum.dense_format;
 
   if (cfg.moe_experts > 0) {
+    std::optional<bool> qtip_layers;
     for (int l = cfg.moe_first_layer; l <= cfg.moe_last_layer; ++l) {
       const std::string w13 = "block.layers." + std::to_string(l) + ".mlp.moe_mlp.W_gate_up";
       const std::string w2 = "block.layers." + std::to_string(l) + ".mlp.moe_mlp.W_down";
-      if (st.has(w13) || st.has(w13 + ".weight") || st.has(w13 + ".trellis") || st.has(w13 + ".part_0.qweight")) {
+      const bool q13 = st.has(w13 + ".weight_codebook_qtip");
+      const bool q2 = st.has(w2 + ".weight_codebook_qtip");
+      if (q13 != q2) throw std::runtime_error("magi2: QTIP requires paired gate/up and down experts at " + w13);
+      if (qtip_layers && *qtip_layers != q13)
+        throw std::runtime_error("magi2: mixed QTIP and non-QTIP expert layers at " + w13);
+      qtip_layers = q13;
+      if (q13 || st.has(w13) || st.has(w13 + ".weight") || st.has(w13 + ".trellis") || st.has(w13 + ".part_0.qweight")) {
         qsum.moe_w13_format = validate_quant_tensor(st, w13, 2 * cfg.expert_intermediate, cfg.moe_d_head(),
                                                     cfg.moe_heads, cfg.moe_experts, convrot_gs);
       }
-      if (st.has(w2) || st.has(w2 + ".weight") || st.has(w2 + ".trellis") || st.has(w2 + ".part_0.qweight")) {
+      if (q2 || st.has(w2) || st.has(w2 + ".weight") || st.has(w2 + ".trellis") || st.has(w2 + ".part_0.qweight")) {
         qsum.moe_w2_format = validate_quant_tensor(st, w2, cfg.moe_d_head(), cfg.expert_intermediate, cfg.moe_heads,
                                                    cfg.moe_experts, convrot_gs);
       }
@@ -496,6 +539,11 @@ void validate_quant_metadata(const Safetensors& st, const Config& cfg, QuantSumm
     const auto spec = quant::parse_comfy_quant(st, pfx);
     if (!spec.has_value()) {
       throw std::runtime_error("magi2: failed to parse " + name);
+    }
+    if (spec->format == "qtip_tcq_2bit") {
+      if (!is_qtip_expert(pfx) || !st.has(std::string(pfx) + ".weight_codebook_qtip"))
+        throw std::runtime_error("magi2: missing QTIP expert codebook for " + name);
+      continue;
     }
     if (spec->format != "int8_tensorwise" && spec->format != "int8_rowwise" && spec->format != "asym_w4a8_int8" &&
         spec->format != "w3a8_int8" && spec->format != "convrot_w4a4" && spec->format != "nvfp4" &&

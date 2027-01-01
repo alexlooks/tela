@@ -18,6 +18,8 @@ struct ComfyQuantSpec {
   int convrot_groupsize = 0;
   int group_size = 0;
   std::string source;
+  std::array<int, 4> trellis{};
+  int num_experts = 0;
 };
 
 bool is_power_of_four(std::int64_t value) noexcept;

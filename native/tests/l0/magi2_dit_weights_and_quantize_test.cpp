@@ -18,6 +18,7 @@
 #include "models/magi2/config.h"
 #include "models/magi2/dit_weights.h"
 #include "models/magi2/kernels/ops.h"
+#include "models/magi2/kernels/qtip.h"
 #include "models/magi2/quantize.h"
 
 #include <seppia_shim/dense.h>
@@ -154,6 +155,22 @@ struct MiniCheckpointBuilder {
     std::vector<std::byte> buf(s.size());
     std::memcpy(buf.data(), s.data(), s.size());
     add_raw(name, Dtype::u8, {static_cast<std::int64_t>(s.size())}, std::move(buf));
+  }
+
+  void add_qtip(const std::string& stem, int experts, int rows, int cols) {
+    const auto n = std::size_t(experts) * rows;
+    std::vector<std::byte> packed(n * (cols / 4));
+    for (std::size_t i = 0; i < packed.size(); ++i)
+      packed[i] = static_cast<std::byte>((i * 37 + i / 97) & 255);
+    add_raw(stem + ".weight", Dtype::u8, {experts, rows, cols / 4}, std::move(packed));
+    std::vector<std::byte> rel(n * (cols / 64));
+    for (std::size_t i = 0; i < rel.size(); ++i) rel[i] = static_cast<std::byte>(0x30 + (i % 12));
+    add_raw(stem + ".weight_s_rel", Dtype::f8_e4m3, {experts, rows, cols / 64}, std::move(rel));
+    add_f32(stem + ".weight_s_channel", {experts, rows}, 0.2f);
+    add_f32(stem + ".weight_codebook_qtip", {1024, 2}, 0.0f);
+    add_str_u8(stem + ".comfy_quant",
+               R"({"format":"qtip_tcq_2bit","group_size":64,"convrot_groupsize":256,"trellis_l":10,)"
+               R"("trellis_s":64,"trellis_v":2,"trellis_r":2,"num_experts":)" + std::to_string(experts) + "}");
   }
 
   void add_asym_w4a8(const std::string& stem, int experts, int rows, int cols) {
@@ -310,7 +327,7 @@ struct MiniCheckpointBuilder {
   }
 };
 
-enum class SynthKind : std::uint8_t { bf16, asym_w4a8, exl3_moe, comfy_nvfp4, rba_nvfp4, convrot_w4a4 };
+enum class SynthKind : std::uint8_t { bf16, asym_w4a8, qtip, exl3_moe, comfy_nvfp4, rba_nvfp4, convrot_w4a4 };
 
 struct Exl3TestCfg {
   int w13_bits = 3;
@@ -349,7 +366,7 @@ fs::path build_mini_checkpoint(const fs::path& dir, const Config& c, SynthKind k
     b.add_f32(p + "mlp.pre_norm.weight", {3 * c.hidden}, 1.0f);
 
     auto add_dense = [&](const std::string& stem, int rows, int cols, float seed) {
-      if (kind == SynthKind::asym_w4a8) {
+      if (kind == SynthKind::asym_w4a8 || kind == SynthKind::qtip) {
         b.add_asym_w4a8(stem, 0, rows, cols);
       } else if (kind == SynthKind::comfy_nvfp4) {
         b.add_comfy_nvfp4(stem, 0, rows, cols);
@@ -378,6 +395,9 @@ fs::path build_mini_checkpoint(const fs::path& dir, const Config& c, SynthKind k
       if (kind == SynthKind::asym_w4a8) {
         b.add_asym_w4a8(p + "mlp.moe_mlp.W_gate_up", c.moe_total_experts(), 2 * c.expert_intermediate, c.moe_d_head());
         b.add_asym_w4a8(p + "mlp.moe_mlp.W_down", c.moe_total_experts(), c.moe_d_head(), c.expert_intermediate);
+      } else if (kind == SynthKind::qtip) {
+        b.add_qtip(p + "mlp.moe_mlp.W_gate_up", c.moe_total_experts(), 2 * c.expert_intermediate, c.moe_d_head());
+        b.add_qtip(p + "mlp.moe_mlp.W_down", c.moe_total_experts(), c.moe_d_head(), c.expert_intermediate);
       } else if (kind == SynthKind::exl3_moe) {
         b.add_exl3_moe(p + "mlp.moe_mlp.W_gate_up", c.moe_total_experts(), 2 * c.expert_intermediate, c.moe_d_head(),
                        exl3.w13_bits, exl3.add_mcg, exl3.mcg_val, exl3.add_mul1);
@@ -993,6 +1013,8 @@ void test_tier2_zero_ram_nvfp4_streaming(const fs::path& comfy_ckpt, const fs::p
   verify_zero_ram_parity(rba_ckpt, "rba_nvfp4");
 }
 
+void test_preunpacked_moe(DitWeights& w, const Config& cfg, cudaStream_t stream, bool qtip);
+
 void test_convrot_w4a4_dense_and_moe_oracle(const fs::path& ckpt, const Config& cfg, cudaStream_t stream) {
   // 1. Bit-exact unpack_sym_i4_to_i8 covering all signed 4-bit nibbles [-8..+7].
   {
@@ -1025,7 +1047,6 @@ void test_convrot_w4a4_dense_and_moe_oracle(const fs::path& ckpt, const Config& 
   // 2. Load convrot_w4a4 checkpoint -> dense linear::ext::multiply + MoE wgemm_up/down vs FP64 oracle.
   const gpu::Profile prof = gpu::pick(gpu::read(0), {});
   const seppia::gpu::Facts facts = gpu::to_seppia_facts(prof.facts);
-  const seppia::kernels::moe::LaunchConfig lcfg = gpu::to_moe_config(prof.facts);
   WeightLoadOptions lo{};
   lo.budget.vram_cap_bytes = 0u;
   DitWeights w = DitWeights::load(ckpt, lo, stream);
@@ -1088,13 +1109,23 @@ void test_convrot_w4a4_dense_and_moe_oracle(const fs::path& ckpt, const Config& 
   const double cos = dot / std::sqrt(ng * nr);
   require(cos >= 0.9995, "convrot_w4a4 dense GEMM cosine too low: " + std::to_string(cos));
 
-  // 3. MoE convrot_w4a4 up + down smoke & parity via unpack_up/down_asym_w4a8 + preunpacked GEMM.
+  test_preunpacked_moe(w, cfg, stream, false);
+  std::printf("PASS convrot_w4a4 dense (cos=%.6f)\n", cos);
+  w.release_all();
+}
+
+void test_preunpacked_moe(DitWeights& w, const Config& cfg, cudaStream_t stream, bool qtip) {
   const LayerPieces& lp1 = w.layer_pieces(1);
-  const MoeHeadWeights mh =
-      w.bind_moe_head(1, 0, w.resident_ptr(lp1.moe_w13_piece(0)), w.resident_ptr(lp1.moe_w2_piece(0)));
-  require(mh.expert.w13_is_asym_w4a8 && mh.expert.asym.w13_is_sym_int4 && mh.expert.w2_is_asym_w4a8 &&
-              mh.expert.asym.w2_is_sym_int4,
-          "convrot_w4a4 MoE binding mismatch");
+  const int head = qtip ? 1 : 0;
+  auto mh = w.bind_moe_head(1, head, w.resident_ptr(lp1.moe_w13_piece(head)), w.resident_ptr(lp1.moe_w2_piece(head)));
+  auto& a = mh.expert.asym;
+  require(mh.expert.w13_is_asym_w4a8 && mh.expert.w2_is_asym_w4a8, "MoE binding mismatch");
+  if (qtip) {
+    require(a.w13_bits == 2 && a.w2_bits == 2 && a.group_size == 64 && a.convrot_groupsize == 256,
+            "QTIP MoE binding mismatch");
+  } else {
+    require(a.w13_is_sym_int4 && a.w2_is_sym_int4, "convrot_w4a4 MoE binding mismatch");
+  }
   seppia::weights::MoeShape shape{};
   shape.experts = cfg.moe_experts;
   shape.top_k = cfg.moe_top_k;
@@ -1102,9 +1133,12 @@ void test_convrot_w4a4_dense_and_moe_oracle(const fs::path& ckpt, const Config& 
   shape.inter = cfg.expert_intermediate;
   shape.act = seppia::Activation::swiglu7;
   shape.swiglu_limit = 7.0f;
-  require(kernels::moe::pick_up_path(lcfg, mh.expert, shape) == kernels::moe::MoePath::asym_w4a8 &&
-              kernels::moe::pick_down_path(lcfg, mh.expert, shape) == kernels::moe::MoePath::asym_w4a8,
-          "convrot_w4a4 MoE must route to asym_w4a8 INT8 TC path");
+  if (!qtip) {
+    const auto lcfg = gpu::to_moe_config(gpu::pick(gpu::read(0), {}).facts);
+    require(kernels::moe::pick_up_path(lcfg, mh.expert, shape) == kernels::moe::MoePath::asym_w4a8 &&
+                kernels::moe::pick_down_path(lcfg, mh.expert, shape) == kernels::moe::MoePath::asym_w4a8,
+            "convrot_w4a4 MoE must route to asym_w4a8 INT8 TC path");
+  }
 
   const int tok = 8;
   kernels::moe::Shape kshape{};
@@ -1151,12 +1185,28 @@ void test_convrot_w4a4_dense_and_moe_oracle(const fs::path& ckpt, const Config& 
   work.max_tiles = max_t;
   work.shape = shape;
   seppia::kernels::moe::route(reinterpret_cast<const std::int32_t*>(d_idx.at(0)), tok, work, stream);
-  kernels::moe::unpack_up_asym_w4a8(mh.expert.asym, shape, reinterpret_cast<std::int8_t*>(d_w13_i8.at(0)), stream);
+  Arena up_scale, down_scale;
+  if (qtip) {
+    const std::size_t up_rows = std::size_t(shape.experts) * 2 * shape.inter;
+    const std::size_t down_rows = std::size_t(shape.experts) * shape.hidden;
+    up_scale.resize(up_rows * sizeof(float));
+    down_scale.resize(down_rows * sizeof(float));
+    auto* up = reinterpret_cast<float*>(up_scale.at(0));
+    auto* down = reinterpret_cast<float*>(down_scale.at(0));
+    CUDA_CHECK(tela::magi2::qtip::unpack_i8(a.w13_codes, a.w13_s_rel, a.w13_codebook, a.w13_s_channel,
+        up_rows, shape.hidden, reinterpret_cast<std::int8_t*>(d_w13_i8.at(0)), up, stream));
+    CUDA_CHECK(tela::magi2::qtip::unpack_i8(a.w2_codes, a.w2_s_rel, a.w2_codebook, a.w2_s_channel,
+        down_rows, shape.inter, reinterpret_cast<std::int8_t*>(d_w2_i8.at(0)), down, stream));
+    a.w13_s_channel = up;
+    a.w2_s_channel = down;
+  } else {
+    kernels::moe::unpack_up_asym_w4a8(a, shape, reinterpret_cast<std::int8_t*>(d_w13_i8.at(0)), stream);
+    kernels::moe::unpack_down_asym_w4a8(a, shape, reinterpret_cast<std::int8_t*>(d_w2_i8.at(0)), stream);
+  }
   kernels::moe::wgemm_up_asym_w4a8_preunpacked(mh.expert.asym, reinterpret_cast<const std::int8_t*>(d_w13_i8.at(0)),
                                                reinterpret_cast<const __nv_bfloat16*>(d_mx.at(0)), tok, work,
                                                reinterpret_cast<__nv_bfloat16*>(d_act.at(0)), d_mws.at(0), up_act_b,
                                                stream);
-  kernels::moe::unpack_down_asym_w4a8(mh.expert.asym, shape, reinterpret_cast<std::int8_t*>(d_w2_i8.at(0)), stream);
   kernels::moe::wgemm_down_asym_w4a8_preunpacked(mh.expert.asym, reinterpret_cast<const std::int8_t*>(d_w2_i8.at(0)),
                                                  reinterpret_cast<const __nv_bfloat16*>(d_act.at(0)), tok, work,
                                                  reinterpret_cast<__nv_bfloat16*>(d_down.at(0)), d_mws.at(0), dn_act_b,
@@ -1220,6 +1270,28 @@ void test_convrot_w4a4_dense_and_moe_oracle(const fs::path& ckpt, const Config& 
                              cudaMemcpyDeviceToHost, stream));
   CUDA_CHECK(cudaStreamSynchronize(stream));
 
+  std::vector<std::uint16_t> fused;
+  if (qtip) {
+    const auto facts = gpu::pick(gpu::read(0), {}).facts;
+    const auto path = kernels::moe::pick_w4a8_fused_path(shape.inter, facts.cc, facts.smem, facts.l2,
+                                                         true, false, a.w2_bits, a.group_size);
+    require(path != kernels::moe::W4A8FusedPath::direct_w4_down, "QTIP cannot use direct W4");
+    if (path == kernels::moe::W4A8FusedPath::preunpacked) {
+      Arena buf;
+      const auto bytes = kernels::moe::asym_w4a8_fused_act_bytes(shape, tok);
+      buf.resize(bytes);
+      kernels::moe::wgemm_up_asym_w4a8_preunpacked_i8(
+          a, reinterpret_cast<const std::int8_t*>(d_w13_i8.at(0)), reinterpret_cast<const __nv_bfloat16*>(d_mx.at(0)),
+          tok, work, buf.at(0), bytes, d_mws.at(0), up_act_b, stream);
+      kernels::moe::wgemm_down_asym_w4a8_preunpacked_i8(
+          a, reinterpret_cast<const std::int8_t*>(d_w2_i8.at(0)), buf.at(0), bytes, tok, work,
+          reinterpret_cast<__nv_bfloat16*>(d_down.at(0)), stream);
+      fused.resize(h_down.size());
+      CUDA_CHECK(cudaMemcpyAsync(fused.data(), d_down.at(0), fused.size() * 2u, cudaMemcpyDeviceToHost, stream));
+      CUDA_CHECK(cudaStreamSynchronize(stream));
+    }
+  }
+  double fused_dot = 0.0, fused_norm = 0.0;
   double moe_dot = 0.0, moe_ng = 0.0, moe_nr = 0.0;
   for (int pair = 0; pair < pairs; ++pair) {
     const int e = h_idx[static_cast<std::size_t>(pair)];
@@ -1233,17 +1305,23 @@ void test_convrot_w4a4_dense_and_moe_oracle(const fs::path& ckpt, const Config& 
       }
       const double ref = acc * double(h_w2_sc[sc2_e + h]);
       const double got = double(bf16::to_f32(h_down[std::size_t(pair) * shape.hidden + h]));
-      require(std::isfinite(got), "convrot_w4a4 MoE output non-finite");
+      require(std::isfinite(got), "MoE output non-finite");
+      if (!fused.empty()) {
+        const double v = bf16::to_f32(fused[std::size_t(pair) * shape.hidden + h]);
+        fused_dot += v * ref;
+        fused_norm += v * v;
+      }
       moe_dot += got * ref;
       moe_ng += got * got;
       moe_nr += ref * ref;
     }
   }
-  require(moe_ng > 1e-6 && moe_nr > 1e-6, "convrot_w4a4 MoE output unexpectedly zero");
+  if (!fused.empty())
+    require(fused_dot / std::sqrt(fused_norm * moe_nr) >= 0.999, "QTIP fused MoE FP64 cosine too low");
+  require(moe_ng > 1e-6 && moe_nr > 1e-6, "MoE output unexpectedly zero");
   const double moe_cos = moe_dot / std::sqrt(moe_ng * moe_nr);
-  require(moe_cos >= 0.999, "convrot_w4a4 MoE FP64 oracle cosine too low: " + std::to_string(moe_cos));
-  std::printf("PASS convrot_w4a4 unpack + dense (cos=%.6f) + MoE INT8 TC (cos=%.6f) ok\n", cos, moe_cos);
-  w.release_all();
+  require(moe_cos >= 0.999, "MoE FP64 oracle cosine too low: " + std::to_string(moe_cos));
+  std::printf("PASS %s MoE INT8 TC (cos=%.6f)\n", qtip ? "QTIP" : "convrot_w4a4", moe_cos);
 }
 
 void test_exl3_moe_all_tiers_parity_and_mcg_gate(const fs::path& exl3_ckpt, const Config& cfg,
@@ -1598,6 +1676,17 @@ int main(int argc, char** argv) {
     }
     const check::ScratchDir tmp("magi2_dit_weights_quant");
     const Config cfg = make_mini_config();
+    if (argc == 1 || (argc == 2 && std::string_view(argv[1]) == "--qtip-only")) {
+      Config qc = cfg;
+      qc.split_merge_intermediate = 512 * qc.moe_heads;
+      qc.expert_intermediate = 2048;
+      const auto path = build_mini_checkpoint(tmp.dir / "ckpt_qtip", qc, SynthKind::qtip);
+      auto qw = DitWeights::load(path, stream);
+      require(qw.quant_summary().moe_w13_format == WeightFormat::qtip_tcq_2bit, "QTIP summary");
+      test_preunpacked_moe(qw, qc, stream, true);
+      qw.release_all();
+    }
+    if (argc == 2 && std::string_view(argv[1]) == "--qtip-only") return;
     const fs::path exl3_ckpt = build_mini_checkpoint(tmp.dir / "ckpt_exl3", cfg, SynthKind::exl3_moe);
     if (argc == 2 && std::string_view(argv[1]) == "--exl3-moe-only") {
       test_exl3_moe_all_tiers_parity_and_mcg_gate(exl3_ckpt, cfg, tmp.dir, stream);

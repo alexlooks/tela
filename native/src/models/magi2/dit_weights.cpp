@@ -824,6 +824,23 @@ MoeMatrixSlot add_moe_head_matrix_st(const Safetensors& st, std::string_view ste
   const auto spec = quant::parse_comfy_quant(st, stem);
   const bool is_w3_spec = (spec && spec->format == "w3a8_int8");
   const bool is_w4_spec = (spec && spec->format == "asym_w4a8_int8");
+  if (spec && spec->format == "qtip_tcq_2bit") {
+    const auto q = qtip_head(st, stem, head_idx, total_heads, experts_per_head, rows, cols);
+    const auto append = [&](const QtipSlice& slice) {
+      const auto offset = bump_align(piece.bytes, slice.bytes);
+      piece.slices.push_back(make_st_slice(st, slice.tensor, slice.offset, slice.bytes, CopyOp::raw, offset, slice.bytes));
+      return offset;
+    };
+    slot.is_asym_w4a8 = true;
+    slot.asym_bits = 2;
+    slot.group_size = spec->group_size;
+    slot.convrot_groupsize = spec->convrot_groupsize;
+    slot.data_offset = append(q.codes);
+    slot.codebook_offset = append(q.codebook);
+    slot.s_channel_offset = append(q.channels);
+    slot.s_rel_offset = append(q.relative);
+    return slot;
+  }
   const bool is_asym = st.has(base + ".weight_codebook") || is_w4_spec || is_w3_spec;
   const bool is_convrot_w4a4 = (spec && spec->format == "convrot_w4a4");
 
@@ -1184,6 +1201,7 @@ MoeHeadWeights bind_moe_slots(const MoeMatrixSlot& w13, const MoeMatrixSlot& w2,
   out.w2_convrot_groupsize = w2.convrot_groupsize;
 
   kernels::moe::AllQuantExpert& aq = out.expert;
+  TELA_CHECK((w13.asym_bits == 2) == (w2.asym_bits == 2), "magi2 weights: unpaired QTIP matrices");
   aq.w13_is_asym_w4a8 = w13.is_asym_w4a8;
   aq.w2_is_asym_w4a8 = w2.is_asym_w4a8;
 

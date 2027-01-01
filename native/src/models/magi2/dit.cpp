@@ -19,6 +19,7 @@
 #include "kernels/norm/norm.h"
 #include "models/common/graph.h"
 #include "models/magi2/kernels/ops.h"
+#include "models/magi2/kernels/qtip.h"
 #include "models/magi2/names.h"
 #include "models/magi2/options.h"
 #include "nn/ctx.h"
@@ -700,7 +701,8 @@ std::size_t Dit::moe_bytes_per_token() const noexcept {
   if (!has_moe) return 0u;
   const QuantSummary& qs = weights_.quant_summary();
   const bool w2_asym =
-      (qs.moe_w2_format == WeightFormat::asym_w4a8_int8 || qs.moe_w2_format == WeightFormat::w3a8_int8);
+      (qs.moe_w2_format == WeightFormat::asym_w4a8_int8 || qs.moe_w2_format == WeightFormat::w3a8_int8 ||
+       qs.moe_w2_format == WeightFormat::qtip_tcq_2bit);
   const bool has_non_asym_convrot = (!w2_asym && qs.convrot_groupsize == linear::convrot::k_group_size);
   return moe_scratch_bytes_per_token(cfg, has_non_asym_convrot);
 }
@@ -1604,7 +1606,7 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
             PiecePin l13 = acquire_piece(weights_, ring, p13, measuring);
             PiecePin l2;
             if (p2 != p13) l2 = acquire_piece(weights_, ring, p2, measuring);
-            const MoeHeadWeights mh = weights_.bind_moe_head(
+            MoeHeadWeights mh = weights_.bind_moe_head(
                 l, h, measuring ? reinterpret_cast<const std::byte*>(std::uintptr_t{0x1000}) : l13.ptr,
                 measuring ? reinterpret_cast<const std::byte*>(std::uintptr_t{0x1000}) : (p2 != p13 ? l2.ptr : l13.ptr));
 
@@ -1614,8 +1616,10 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
                 (!mh.expert.w2_is_asym_w4a8 && mh.w2_convrot_groupsize == linear::convrot::k_group_size);
 
             const auto head_scope = c.scope();
-            const bool hoist_w13 = (eff_s > moe_chunk) && mh.expert.w13_is_asym_w4a8;
-            const bool hoist_w2 = (eff_s > moe_chunk) && mh.expert.w2_is_asym_w4a8;
+            auto& asym = mh.expert.asym;
+            const bool qtip = mh.expert.w13_is_asym_w4a8 && asym.w13_bits == 2;
+            const bool hoist_w13 = (qtip || eff_s > moe_chunk) && mh.expert.w13_is_asym_w4a8;
+            const bool hoist_w2 = (qtip || eff_s > moe_chunk) && mh.expert.w2_is_asym_w4a8;
             const bool can_pair_asym = !cap_active && mh.expert.w13_is_asym_w4a8 && mh.expert.w2_is_asym_w4a8 &&
                                        mh.expert.asym.gate_up != sw::GateUpLayout::nongated;
             const kmoe::W4A8FusedPath fused_path =
@@ -1632,7 +1636,22 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
             const nn::Workspace w2_hoist = c.alloc_ws(hoist_w2 ? kmoe::asym_w4a8_down_unpacked_bytes(sshape) : 0u);
             const auto* w13_i8 = static_cast<const std::int8_t*>(w13_hoist.data);
             const auto* w2_i8 = static_cast<const std::int8_t*>(w2_hoist.data);
-            if (!measuring) {
+            if (qtip) {
+              const auto up_scales = c.alloc<float>(n_exp, 2 * e_inter);
+              const auto down_scales = c.alloc<float>(n_exp, d_head);
+              if (!measuring) {
+                CUDA_CHECK(tela::magi2::qtip::unpack_i8(
+                    asym.w13_codes, asym.w13_s_rel, asym.w13_codebook, asym.w13_s_channel,
+                    std::size_t(n_exp) * 2 * e_inter, d_head, static_cast<std::int8_t*>(w13_hoist.data),
+                    up_scales.data, stream));
+                CUDA_CHECK(tela::magi2::qtip::unpack_i8(
+                    asym.w2_codes, asym.w2_s_rel, asym.w2_codebook, asym.w2_s_channel,
+                    std::size_t(n_exp) * d_head, e_inter, static_cast<std::int8_t*>(w2_hoist.data),
+                    down_scales.data, stream));
+                asym.w13_s_channel = up_scales.data;
+                asym.w2_s_channel = down_scales.data;
+              }
+            } else if (!measuring) {
               if (hoist_w13) {
                 kmoe::unpack_up_asym_w4a8(mh.expert.asym, sshape, static_cast<std::int8_t*>(w13_hoist.data), stream);
               }

@@ -1506,9 +1506,12 @@ void quantize_asym_act(const __nv_bfloat16* x, int rows, int cols, bool use_rot,
   }
 }
 
-void validate_asym_up_shape(const AsymW4A8Expert& expert, const seppia::weights::MoeShape& s, const char* tag) {
+void validate_asym_up_shape(const AsymW4A8Expert& expert, const seppia::weights::MoeShape& s, const char* tag,
+                              bool preunpacked = false) {
   TELA_CHECK(s.hidden > 0 && s.inter > 0 && s.experts > 0 && s.top_k > 0, std::string(tag) + ": invalid shape");
-  TELA_CHECK(linear::asym_w4a8::valid_bits_cols(expert.w13_is_sym_int4 ? 4 : expert.w13_bits, s.hidden) &&
+  const bool decoded = preunpacked && expert.w13_bits == 2 && expert.group_size == 64 &&
+                       expert.convrot_groupsize == 256 && !expert.w13_is_sym_int4;
+  TELA_CHECK((decoded || linear::asym_w4a8::valid_bits_cols(expert.w13_is_sym_int4 ? 4 : expert.w13_bits, s.hidden)) &&
                  (expert.w13_is_sym_int4 ||
                   (expert.group_size > 0 && (expert.group_size % 16) == 0 && (s.hidden % expert.group_size) == 0)),
              std::string(tag) + ": invalid hidden/bits/group_size alignment");
@@ -1519,10 +1522,13 @@ void validate_asym_up_shape(const AsymW4A8Expert& expert, const seppia::weights:
              std::string(tag) + ": requires gated swiglu/swiglu7");
 }
 
-void validate_asym_down_shape(const AsymW4A8Expert& expert, const seppia::weights::MoeShape& s, const char* tag) {
+void validate_asym_down_shape(const AsymW4A8Expert& expert, const seppia::weights::MoeShape& s, const char* tag,
+                              bool preunpacked = false) {
   TELA_CHECK(s.hidden > 0 && (s.hidden % 2) == 0 && s.inter > 0 && s.experts > 0 && s.top_k > 0,
              std::string(tag) + ": invalid shape");
-  TELA_CHECK(linear::asym_w4a8::valid_bits_cols(expert.w2_is_sym_int4 ? 4 : expert.w2_bits, s.inter) &&
+  const bool decoded = preunpacked && expert.w2_bits == 2 && expert.group_size == 64 &&
+                       expert.convrot_groupsize == 256 && !expert.w2_is_sym_int4;
+  TELA_CHECK((decoded || linear::asym_w4a8::valid_bits_cols(expert.w2_is_sym_int4 ? 4 : expert.w2_bits, s.inter)) &&
                  (expert.w2_is_sym_int4 ||
                   (expert.group_size > 0 && (expert.group_size % 16) == 0 && (s.inter % expert.group_size) == 0)),
              std::string(tag) + ": invalid inter/bits/group_size alignment");
@@ -1666,7 +1672,7 @@ void wgemm_up_asym_w4a8_preunpacked(const AsymW4A8Expert& expert, const std::int
                                     std::optional<W4A8TilePath> tile_path) {
   TELA_CHECK(tokens >= 0, "moe::wgemm_up_asym_w4a8_preunpacked: negative tokens");
   const seppia::weights::MoeShape& s = work.shape;
-  validate_asym_up_shape(expert, s, "moe::wgemm_up_asym_w4a8_preunpacked");
+  validate_asym_up_shape(expert, s, "moe::wgemm_up_asym_w4a8_preunpacked", true);
   if (tokens == 0) return;
 
   TELA_CHECK(x != nullptr && act != nullptr && w13_i8 != nullptr && expert.w13_s_channel != nullptr,
@@ -1740,7 +1746,7 @@ void wgemm_down_asym_w4a8_preunpacked(const AsymW4A8Expert& expert, const std::i
                                       std::optional<W4A8TilePath> tile_path) {
   TELA_CHECK(tokens >= 0, "moe::wgemm_down_asym_w4a8_preunpacked: negative tokens");
   const seppia::weights::MoeShape& s = work.shape;
-  validate_asym_down_shape(expert, s, "moe::wgemm_down_asym_w4a8_preunpacked");
+  validate_asym_down_shape(expert, s, "moe::wgemm_down_asym_w4a8_preunpacked", true);
   if (tokens == 0) return;
 
   TELA_CHECK(act != nullptr && down != nullptr && w2_i8 != nullptr && expert.w2_s_channel != nullptr,
@@ -1857,7 +1863,7 @@ void wgemm_up_asym_w4a8_preunpacked_i8(const AsymW4A8Expert& expert, const std::
                                        cudaStream_t stream) {
   TELA_CHECK(tokens >= 0, "moe::wgemm_up_asym_w4a8_preunpacked_i8: negative tokens");
   const seppia::weights::MoeShape& s = work.shape;
-  validate_asym_up_shape(expert, s, "moe::wgemm_up_asym_w4a8_preunpacked_i8");
+  validate_asym_up_shape(expert, s, "moe::wgemm_up_asym_w4a8_preunpacked_i8", true);
   TELA_CHECK((s.inter % k_fused_group) == 0,
              "moe::wgemm_up_asym_w4a8_preunpacked_i8: inter must be a multiple of 256");
   if (tokens == 0) return;
@@ -1929,7 +1935,7 @@ void wgemm_down_asym_w4a8_preunpacked_i8(const AsymW4A8Expert& expert, const std
                                          cudaStream_t stream) {
   TELA_CHECK(tokens >= 0, "moe::wgemm_down_asym_w4a8_preunpacked_i8: negative tokens");
   const seppia::weights::MoeShape& s = work.shape;
-  validate_asym_down_shape(expert, s, "moe::wgemm_down_asym_w4a8_preunpacked_i8");
+  validate_asym_down_shape(expert, s, "moe::wgemm_down_asym_w4a8_preunpacked_i8", true);
   TELA_CHECK((s.inter % k_fused_group) == 0,
              "moe::wgemm_down_asym_w4a8_preunpacked_i8: inter must be a multiple of 256");
   if (tokens == 0) return;

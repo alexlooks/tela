@@ -21,6 +21,7 @@ enum class WeightFormat : std::uint8_t {
   nvfp4,
   fp8_e4m3,
   exl3,
+  qtip_tcq_2bit,
 };
 
 struct PartitionedNvfp4Info {
@@ -156,6 +157,22 @@ constexpr std::size_t derive_piece_soft_cap_bytes(std::size_t usable_vram_bytes,
   const std::size_t denom = static_cast<std::size_t>(std::max(1, min_ring_slots) + 1);
   return std::min(ceil_bytes, std::max<std::size_t>(1u, usable_vram_bytes / denom));
 }
+
+struct QtipSlice {
+  const TensorView& tensor;
+  std::size_t offset;
+  std::size_t bytes;
+};
+
+struct QtipHead {
+  QtipSlice codes;
+  QtipSlice codebook;
+  QtipSlice channels;
+  QtipSlice relative;
+};
+
+QtipHead qtip_head(const Safetensors& st, std::string_view prefix, int head, int heads,
+                   int experts_per_head, int rows, int cols);
 
 bool is_magi2_checkpoint(const Safetensors& st) noexcept;
 std::optional<PartitionedNvfp4Info> probe_partitioned_nvfp4_moe(const Safetensors& st, std::string_view prefix,

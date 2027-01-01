@@ -183,6 +183,14 @@ std::optional<ComfyQuantSpec> parse_comfy_quant(const Safetensors& st, std::stri
       out.convrot_groupsize = gs;
     }
   }
+  if (out.format == "qtip_tcq_2bit") {
+    const auto required = [&](const char* key) {
+      if (!j.contains(key)) throw std::runtime_error(out.source + ": missing " + key);
+      return parse_positive_int(j.at(key), path_str, out.source, key);
+    };
+    out.trellis = {required("trellis_l"), required("trellis_s"), required("trellis_v"), required("trellis_r")};
+    out.num_experts = required("num_experts");
+  }
   if (j.contains("group_size")) {
     const int gs = parse_positive_int(j["group_size"], path_str, out.source, "group_size");
     if (!tela::is_pow2(static_cast<std::size_t>(gs))) {
