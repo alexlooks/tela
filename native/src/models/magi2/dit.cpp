@@ -20,6 +20,7 @@
 #include "models/common/graph.h"
 #include "models/magi2/kernels/ops.h"
 #include "models/magi2/kernels/qtip.h"
+#include "models/magi2/kernels/dwd_pixel.h"
 #include "models/magi2/names.h"
 #include "models/magi2/options.h"
 #include "nn/ctx.h"
@@ -807,6 +808,8 @@ GraphKey Dit::make_graph_key(const ForwardInput& in, cudaStream_t stream) const 
   k.perm_ptr = reinterpret_cast<std::uintptr_t>(in.perm);
   k.inv_perm_ptr = reinterpret_cast<std::uintptr_t>(in.inv_perm);
   k.video_out_ptr = reinterpret_cast<std::uintptr_t>(in.video_out_f32);
+  k.dwd_projection_ptr = reinterpret_cast<std::uintptr_t>(in.dwd_projection);
+  k.dwd_features_ptr = reinterpret_cast<std::uintptr_t>(in.dwd_features);
   k.audio_out_ptr = reinterpret_cast<std::uintptr_t>(in.audio_out_f32);
   k.scratch_ptr = reinterpret_cast<std::uintptr_t>(scratch_arena_.at(0));
   k.scratch_bytes = scratch_arena_.capacity();
@@ -1867,6 +1870,12 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
     }
 
     const int out_vid_rows = ended_compacted ? eff_main_video : in.sizes[0];
+    if (!measuring && in.dwd_features) {
+      TELA_CHECK(in.dwd_projection && in.main_video_rows > 0 && in.main_video_rows <= out_vid_rows &&
+                     in.step + 1 == in.steps, "magi2: invalid final DWD capture");
+      tela::magi2::ops::rms_norm_skinny_proj_bf16_to_f32(s_cur, in.dwd_projection, nullptr, in.dwd_features,
+                                                         in.main_video_rows, mhc_dim, dwd::k_rank, k_rms_eps, stream);
+    }
     if (out_vid_rows > 0 && !measuring) {
       tela::magi2::ops::rms_norm_skinny_proj_bf16_to_f32(s_cur, paw->final_video_w, nullptr, in.video_out_f32,
                                                          out_vid_rows, mhc_dim, cfg.video_in_channels, k_rms_eps,

@@ -110,11 +110,12 @@ int snap_quantum_16(double px) {
 
 model::Sampler parse_sampler_kind(std::string_view key, std::string_view value) {
   const std::string low = ascii_lower(trim(value));
+  if (low == "piflow") return model::Sampler::piflow;
   if (low == "euler") return model::Sampler::euler;
   if (low == "res_2s" || low == "res-2s") return model::Sampler::res_2s;
   if (low == "dpmpp_2m" || low == "dpmpp-2m") return model::Sampler::dpmpp_2m;
   if (low == "unipc") return model::Sampler::unipc;
-  fail(key, value, "supported samplers for magi2: euler, res_2s, dpmpp_2m, unipc");
+  fail(key, value, "supported samplers for magi2: piflow, euler, res_2s, dpmpp_2m, unipc");
 }
 
 float resolve_effective_cfg(float req_cfg, float extras_cfg, const model::GuidanceConfig& guidance) {
@@ -489,6 +490,9 @@ FamilyExtras parse_extras(const engine::Options& opts, int max_blocks, bool vali
       ex.video_vae = parse::path_from_utf8(val);
     } else if (key == "turbo-vae" || key == "turbo-vaed") {
       ex.turbo_vae = parse::path_from_utf8(val);
+    } else if (key == "magi2-dwd") {
+      if (val.empty() || !ex.dwd_head.empty()) fail(key, val, "expected one MAGI-2 DWD head");
+      ex.dwd_head = parse::path_from_utf8(val);
     } else if (key == "audio-vae" || key == "ear-vae") {
       ex.audio_vae = parse::path_from_utf8(val);
     } else if (key == "audio-latent-stats" || key == "audio-stats") {
@@ -591,6 +595,20 @@ FamilyExtras parse_extras(const engine::Options& opts, int max_blocks, bool vali
     } else {
       throw parse::ValidationError("magi2: unknown option '" + std::string(key) + "'", std::string(key));
     }
+  }
+  const bool pi = ex.sampler == model::Sampler::piflow;
+  if (pi || !ex.dwd_head.empty()) {
+    if (!ex.knots.empty() || ex.denoise != 1.f || ex.stop_after_step != 0 || !ex.resume_path.empty() ||
+        !ex.resume_dir.empty() || ex.guidance.has_slg() || ex.attention.step_cache != plan::StepCache::off ||
+        ex.attention.reuse_blocks != 0 || ex.attention.ref_cache != plan::RefCache::off || !opts.capture_hessians.empty())
+      throw parse::ValidationError("magi2: distilled inference requires a full uncached schedule without SLG or resume",
+                                   "sampler");
+    if (pi && ((opts.steps != 2 && opts.steps != 4) || opts.loras.size() != 1 ||
+               opts.loras.front().strength != 1.f || opts.loras.front().sigma.active() || opts.loras.front().blocks.active))
+      throw parse::ValidationError("magi2 piflow requires 2 or 4 steps and one dedicated LoRA at strength 1", "sampler");
+    if (!ex.dwd_head.empty() && (!opts.is_decode || !ex.turbo_vae.empty() ||
+                                 (!pi && ex.sampler != model::Sampler::euler)))
+      throw parse::ValidationError("magi2 DWD requires decode, Euler or piflow, and no Turbo VAE", "magi2-dwd");
   }
   if (ex.attention.step_cache == plan::StepCache::liteca) {
     throw parse::ValidationError(

@@ -42,6 +42,8 @@ struct ForwardInput {
   const std::int32_t* inv_perm = nullptr;
   float* video_out_f32 = nullptr;
   float* audio_out_f32 = nullptr;
+  const float* dwd_projection = nullptr;
+  float* dwd_features = nullptr;
   int total_rows = 0;
   int valid_rows = 0;
   int main_video_rows = 0;
@@ -99,6 +101,8 @@ struct GraphKey {
   std::uintptr_t perm_ptr = 0;
   std::uintptr_t inv_perm_ptr = 0;
   std::uintptr_t video_out_ptr = 0;
+  std::uintptr_t dwd_projection_ptr = 0;
+  std::uintptr_t dwd_features_ptr = 0;
   std::uintptr_t audio_out_ptr = 0;
   std::uintptr_t scratch_ptr = 0;
   std::size_t scratch_bytes = 0;

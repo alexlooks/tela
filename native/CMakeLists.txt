@@ -696,6 +696,7 @@ add_library(tela_magi2 STATIC
   src/models/magi2/refmod_build.cpp
   src/models/magi2/pipeline.cpp
   src/models/magi2/kernels/ops.cu
+  src/models/magi2/kernels/dwd.cu
   src/models/magi2/kernels/qtip.cu
 )
 target_link_libraries(tela_magi2 PUBLIC tela_magi2_spec tela_qwen35 tela_wan_vae tela_seppia_kernels seppia_weights_cpu tela_common tela_kernels)
@@ -1013,6 +1014,7 @@ if(TELA_TESTS)
   tela_add_host_test(magi2_wave1_spec tests/cpu/models/magi2_wave1_spec.cpp tela_options_host tela_families_stub_host)
   tela_add_host_test(magi2_host_spec tests/cpu/models/magi2_host_spec.cpp tela_magi2_spec)
   tela_add_host_test(magi2_qtip tests/cpu/models/magi2_qtip.cpp tela_magi2_spec)
+  tela_add_host_test(magi2_distilled tests/cpu/models/magi2_distilled.cpp tela_magi2_spec)
   target_compile_definitions(test_magi2_host_spec PRIVATE TELA_FUZZ_CORPUS_DIR="${PROJECT_SOURCE_DIR}/tests/fuzz/corpus")
   tela_add_host_test(magi2_unhappy tests/cpu/models/magi2_unhappy.cpp tela_magi2_spec)
   tela_add_host_test(magi2_window tests/cpu/models/magi2_window.cpp tela_magi2_spec)

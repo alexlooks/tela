@@ -21,6 +21,8 @@
 #include "models/common/fit.h"
 #include "models/common/observer.h"
 #include "models/magi2/audio_vae.h"
+#include "models/magi2/distilled.h"
+#include "models/magi2/kernels/dwd.h"
 #include "models/magi2/cond_media.h"
 #include "models/magi2/config.h"
 #include "models/magi2/decode.h"
@@ -76,7 +78,8 @@ using Clock = std::chrono::steady_clock;
 using engine::elapsed_ms;
 using engine::emit_progress;
 
-constexpr std::array<engine::OptionDef, 47> k_family_options = {{
+constexpr std::array<engine::OptionDef, 48> k_family_options = {{
+    {"magi2-dwd", engine::OptionKind::model_asset, engine::HttpMode::deny, engine::OptionRole::none, "loras"},
     {"video-vae", engine::OptionKind::model_asset, engine::HttpMode::deny, engine::OptionRole::none, "vae"},
     {"turbo-vae", engine::OptionKind::model_asset, engine::HttpMode::deny, engine::OptionRole::none, "vae"},
     {"audio-vae", engine::OptionKind::model_asset, engine::HttpMode::deny, engine::OptionRole::none, "vae"},
@@ -246,6 +249,7 @@ struct ConfigurePlan {
   fs::path capture_hessians;
   engine::PreviewMode preview_mode = engine::PreviewMode::auto_;
   FamilyExtras extras{};
+  std::optional<dwd::Head> dwd_head;
   std::vector<lora::File> loras;
   WeightBudgetConfig budget_cfg{};
   plan::CudaGraph cuda_graph = plan::CudaGraph::auto_;
@@ -629,6 +633,10 @@ class Magi2Pipeline final : public engine::Pipeline {
   engine::ResidencyStatus residency_status() const noexcept override {
     engine::ResidencyStatus st{};
     st.host_resident_bytes = plan::host_bytes(plan_resources_);
+    if (dwd_head_) {
+      st.host_resident_bytes += sizeof(float) * (dwd_head_->projection.capacity() + dwd_head_->weight.capacity() +
+                                                 dwd_head_->bias.capacity());
+    }
     if (io_stage_) st.host_resident_bytes += io_stage_->pinned_bytes();
     if (!dit_.is_loaded()) return st;
     const PieceSummary ps = dit_.weights().summary();
@@ -692,6 +700,14 @@ class Magi2Pipeline final : public engine::Pipeline {
         !plan.extras.canvas.empty() || !plan.extras.first_frame.empty() || !plan.extras.dub_video.empty();
     validate_conditioning(plan.extras, has_extra_init, plan.cfg.num_layers);
 
+    if (plan.extras.sampler == model::Sampler::piflow) {
+      const Safetensors adapter(plan.loras.front().path);
+      require_distilled_format(adapter, "tela_magi2_piflow", plan.default_steps);
+    }
+    if (!plan.extras.dwd_head.empty()) {
+      engine::check_file(plan.extras.dwd_head, "magi2-dwd");
+      plan.dwd_head = dwd::Head::load(plan.extras.dwd_head, plan.cfg.mhc_dim(), plan.default_steps);
+    }
     if (!plan.loras.empty()) {
       bool any_fold = false;
       std::vector<lora::File> check_loras = plan.loras;
@@ -800,6 +816,7 @@ class Magi2Pipeline final : public engine::Pipeline {
     capture_hessians_ = std::move(plan.capture_hessians);
     preview_mode_ = plan.preview_mode;
     extras_ = std::move(plan.extras);
+    dwd_head_ = std::move(plan.dwd_head);
     loras_ = std::move(plan.loras);
     budget_cfg_ = plan.budget_cfg;
     cuda_graph_ = plan.cuda_graph;
@@ -918,6 +935,12 @@ class Magi2Pipeline final : public engine::Pipeline {
     const std::string eff_prompt_neg =
         (in.prompt_neg != nullptr && *in.prompt_neg != '\0') ? std::string(in.prompt_neg) : extras_.prompt_neg;
     const bool need_uncond = eff_cfg_scale > 1.0f;
+    const bool pi = extras_.sampler == model::Sampler::piflow;
+    if ((pi || dwd_head_) && need_uncond)
+      throw parse::ValidationError("magi2: distilled inference requires CFG 1", "cfg");
+    if (dwd_head_ && (has_init_latent || has_last_frame || !extras_.pins.empty()))
+      throw parse::ValidationError("magi2 DWD v1 does not support locked video frames", "magi2-dwd");
+    const auto dl = dwd_head_ ? dwd::layout(cfg_.mhc_dim(), lat_t, lat_h, lat_w) : dwd::Layout{};
 
     engine::Picture last_frame_pic{};
     if (has_last_frame) {
@@ -1209,7 +1232,9 @@ class Magi2Pipeline final : public engine::Pipeline {
         (eff_attention.variant == plan::Variant::spark && eff_attention.topk > 0.0f &&
          eff_attention.topk < 1.0f);
     const int qkv_chunk_rows = resolve_qkv_chunk_rows(eff_attention, 0);
-    const Schedule sched = build_schedule(req.steps, extras_.knots, req.shift, req.audio_shift, extras_.denoise);
+    const Schedule sched = pi ? piflow_schedule(req.steps, req.shift, req.audio_shift)
+                              : build_schedule(req.steps, extras_.knots, req.shift, req.audio_shift, extras_.denoise);
+    if (pi) perf::state().set_field("magi2_schedule", "piflow");
     const int eff_steps = static_cast<int>(sched.video_ts.size()) - 1;
     perf::state().set_field("magi2_steps", std::to_string(eff_steps));
     perf::state().set_field("magi2_loras", std::to_string(loras_.size()));
@@ -1314,7 +1339,7 @@ class Magi2Pipeline final : public engine::Pipeline {
           .need_init_clean_vid = !init_clean_vid_h.empty(),
           .need_a_mask = cand_na > 0 && (!clean_aud_h.empty() || (is_windowed_cand && win_sched.seq_steps > 0)),
       });
-      const std::size_t cand_step_b = plan_step_arena(cand_spec).total_bytes;
+      const std::size_t cand_step_b = checked::add(plan_step_arena(cand_spec).total_bytes, dl.bytes);
       const plan::StepCache cand_sc =
           (!is_windowed_cand && capture_hessians_.empty()) || (is_windowed_cand && win_sched.seq_steps == eff_steps)
               ? eff_attention.step_cache
@@ -1349,6 +1374,8 @@ class Magi2Pipeline final : public engine::Pipeline {
     const window::Plan win_plan =
         window::plan(win_q, lat_t, n_audio, 0, extras_.window_frames, extras_.window_overlap, probe_win_fit,
                      window::NoFit{});
+    if (win_plan.is_windowed() && (pi || dwd_head_))
+      throw parse::ValidationError("magi2: distilled inference requires a single window", "window");
     validate_window_compat(extras_, eff_cfg_scale, win_plan, win_sched, eff_steps);
     if (win_plan.is_windowed() && !capture_hessians_.empty()) {
       throw parse::ValidationError("magi2: --capture-hessians is not supported with multi-window sampling",
@@ -1773,6 +1800,7 @@ class Magi2Pipeline final : public engine::Pipeline {
         .need_init_prev_aud = has_resumed_prev && aud_elems > 0u && !resumed->prev_x0_audio.empty(),
     });
     const StepArenaLayout lay = plan_step_arena(step_spec);
+    const std::size_t step_bytes = checked::add(lay.total_bytes, dl.bytes);
     const std::size_t sampler_bytes = sampler_arena_bytes(SamplerArenaSpec{
         .vid_elems = vid_elems,
         .aud_elems = aud_elems,
@@ -1803,11 +1831,13 @@ class Magi2Pipeline final : public engine::Pipeline {
           run_budget.host_pin_reserve_bytes, plan::reuse_pin_bytes(reuse_cfg, plan_layout, plan_dims));
     }
     const VramPlan vp = dit_.make_vram_plan(
-        wl, checked::add(checked::add(lay.total_bytes, sampler_bytes), hessian_vram), vram_mapped_bytes(), run_budget);
+        wl, checked::add(checked::add(step_bytes, sampler_bytes), hessian_vram), vram_mapped_bytes(), run_budget);
     prepare_dit(vp, run_budget, restore_ms, stream);
 
     if (plan_resources_.cache) plan::sync(plan_resources_);
-    step_arena_.ensure(lay.total_bytes);
+    step_arena_.ensure(step_bytes);
+    auto* head_base = dwd_head_ ? step_arena_.at(lay.total_bytes) : nullptr;
+    bool captured_dwd = false;
 
     auto* d_vid_lat = reinterpret_cast<float*>(step_arena_.at(lay.vid_lat));
     auto* d_vid_rows = reinterpret_cast<float*>(step_arena_.at(lay.vid_rows));
@@ -1840,6 +1870,12 @@ class Magi2Pipeline final : public engine::Pipeline {
     auto* d_mask_aud = !mask_aud_h.empty() ? reinterpret_cast<float*>(step_arena_.at(lay.mask_aud)) : nullptr;
 
     PinnedUploader& stage = io_stage();
+    if (dwd_head_) {
+      stage.upload(head_base + dl.projection, dwd_head_->projection.data(),
+                   dwd_head_->projection.size() * sizeof(float), stream);
+      stage.upload(head_base + dl.weight, dwd_head_->weight.data(), dwd_head_->weight.size() * sizeof(float), stream);
+      stage.upload(head_base + dl.bias, dwd_head_->bias.data(), dwd_head_->bias.size() * sizeof(float), stream);
+    }
     stage.upload(d_vid_lat, init_vid_h.data(), vid_elems * sizeof(float), stream);
     if (aud_elems > 0u) stage.upload(d_aud_lat, init_aud_h.data(), aud_elems * sizeof(float), stream);
     if (d_init_prev_vid != nullptr) {
@@ -2019,7 +2055,13 @@ class Magi2Pipeline final : public engine::Pipeline {
         fwd.plan_resources = &plan_resources_;
         fwd.plan_state = d_plan_state;
       }
+      if (dwd_head_ && ev.step + 1 == ev.steps && ev.branch == EvalBranch::cond && !ev.is_substep &&
+          ev.skip_layer_mask == 0u) {
+        fwd.dwd_projection = reinterpret_cast<const float*>(head_base + dl.projection);
+        fwd.dwd_features = reinterpret_cast<float*>(head_base + dl.features);
+      }
       dit_.forward(fwd, stream);
+      captured_dwd |= fwd.dwd_features != nullptr;
       tela::magi2::ops::unpatchify_video(d_v_vid_rows, ev.v_vid_out, cfg_.video_in_channels, lat_t, lat_h, lat_w,
                                          cfg_.video_in_channels, stream);
       if (use_ref_aud && aud_elems > 0u) {
@@ -2092,13 +2134,42 @@ class Magi2Pipeline final : public engine::Pipeline {
       res.audio_latent_ndim = 3;
       stage.download(res.audio_latent.data(), d_aud_lat, aud_elems * sizeof(float), stream);
     }
+    Clock::time_point t_dec0;
+    if (dwd_head_) {
+      t_dec0 = Clock::now();
+      TELA_CHECK(captured_dwd, "magi2: DWD final features unavailable");
+      emit_progress(fn, ctx, TELA_STAGE_DECODE_START, 0, 1);
+      const auto bytes = checked::mul(total_video_frames, dl.frame_bytes);
+      gpu::require_host_memory(bytes, "magi2 DWD video");
+      res.frames.resize(bytes);
+      res.frame_count = total_video_frames;
+      auto* rgb = reinterpret_cast<std::uint8_t*>(head_base + dl.rgb);
+      auto* invalid = reinterpret_cast<int*>(head_base + dl.invalid);
+      CUDA_CHECK(cudaMemsetAsync(invalid, 0, sizeof(int), stream));
+      const int frames = total_video_frames - len.tail;
+      for (int frame = 0; frame < frames; ++frame) {
+        throw_if_cancelled(cancel_flag_);
+        CUDA_CHECK(dwd::render_frame(reinterpret_cast<float*>(head_base + dl.features),
+                                     reinterpret_cast<float*>(head_base + dl.weight),
+                                     reinterpret_cast<float*>(head_base + dl.bias), frame, lat_t, lat_h, lat_w,
+                                     rgb, invalid, stream));
+        stage.download(res.frames.data() + frame * dl.frame_bytes, rgb, dl.frame_bytes, stream);
+      }
+      int failed = 0;
+      stage.download(&failed, invalid, sizeof(int), stream);
+      TELA_CHECK(!failed, "magi2: non-finite DWD pixel");
+      for (int i = frames; i < total_video_frames; ++i)
+        std::memcpy(res.frames.data() + i * dl.frame_bytes, res.frames.data() + (frames - 1) * dl.frame_bytes,
+                    dl.frame_bytes);
+      perf::state().set_field("magi2_dwd_ms", std::to_string(elapsed_ms(t_dec0)));
+    }
     stage.release_gpu();
     stage.release_staging();
+    if (!dwd_head_) t_dec0 = Clock::now();
 
-    const auto t_dec0 = Clock::now();
     if (is_decode_ || extras_.stop_preview) {
       release_scratch(stream);
-      emit_progress(fn, ctx, TELA_STAGE_DECODE_START, 0, 1);
+      if (!dwd_head_) emit_progress(fn, ctx, TELA_STAGE_DECODE_START, 0, 1);
       decode_outputs(req, len, n_audio, has_dub, audio_disabled, has_forced_audio, passthrough_audio_pcm,
                      passthrough_audio_rate, res, stream);
       peak_vram = std::max(peak_vram, vram_mapped_bytes());
@@ -2483,7 +2554,7 @@ class Magi2Pipeline final : public engine::Pipeline {
     const int lat_t = len.video_t;
     const int lat_h = req.height / k_vae_spatial_stride;
     const int lat_w = req.width / k_vae_spatial_stride;
-    const bool need_video_dec = !has_dub && !extras_.turbo_vae.empty();
+    const bool need_video_dec = !dwd_head_ && !has_dub && !extras_.turbo_vae.empty();
     const bool need_audio_dec = !audio_disabled && !has_forced_audio && n_audio > 0 && !extras_.audio_vae.empty() &&
                                 !extras_.audio_latent_stats.empty();
 
@@ -2588,6 +2659,7 @@ class Magi2Pipeline final : public engine::Pipeline {
     codec_arena_.release();
     release_io_stage();
     dit_.release_vram(stream);
+    dwd_head_.reset();
     is_parked_ = false;
     is_ready_ = false;
   }
@@ -2601,6 +2673,7 @@ class Magi2Pipeline final : public engine::Pipeline {
   fs::path capture_hessians_;
   engine::PreviewMode preview_mode_ = engine::PreviewMode::auto_;
   FamilyExtras extras_{};
+  std::optional<dwd::Head> dwd_head_;
   std::vector<lora::File> loras_;
   WeightBudgetConfig budget_cfg_{};
   plan::CudaGraph cuda_graph_ = plan::CudaGraph::auto_;

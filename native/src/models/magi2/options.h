@@ -85,6 +85,7 @@ struct RefSpec {
 struct FamilyExtras {
   std::filesystem::path video_vae;
   std::filesystem::path turbo_vae;
+  std::filesystem::path dwd_head;
   std::filesystem::path audio_vae;
   std::filesystem::path audio_latent_stats;
   std::filesystem::path dit_config;
