@@ -17,6 +17,11 @@ SWEEP = {"6-dense": [], "6-select": ["--qtip-selective", "on"], "6-routes": ["--
 for percent in (50, 30, 20, 10):
     SWEEP[f"6-spark{percent}"] = ["--spark-topk", str(percent / 100),
                                   "--spark-warmup", "0.33" if percent >= 30 else "0.17"]
+BLOCKS = {f"6-block{b}": b for b in ("auto", "32", "64", "128", "256")}
+BLOCKS["6-select64"] = "64"
+for name, block in BLOCKS.items():
+    SWEEP[name] = ["--qtip-block", block]
+SWEEP["6-select64"] += ["--qtip-selective", "on"]
 CASES.update(dict.fromkeys(SWEEP, (6, "off")))
 OWNED = {"--seed", "--steps", "--lora", "--knots", "--resume", "--stop-after-step",
          "--output", "-o", "--decode", "--denoise", "--step-cache", "--reuse",
@@ -32,7 +37,7 @@ def render_args(base, case, seed, lora, video):
     steps, cache = CASES[case]
     extra = []
     if case in SWEEP:
-        if any(a.startswith(("--spark", "--qtip-selective", "--moe-profile")) for a in base):
+        if any(a.startswith(("--spark", "--qtip-selective", "--moe-profile", "--qtip-block")) for a in base):
             raise ValueError("remove Spark and route flags for controlled sweeps")
         extra = ["--spark", "on" if "spark" in case else "off", *SWEEP[case]]
     return [*base, *extra, "--seed", str(seed), "--steps", str(steps), "--lora", f"{lora}:1.0",
@@ -58,11 +63,23 @@ def metrics(log, case):
         active, total = map(int, fields["magi2_spark"].split("/"))
         if not 0 <= active <= total or total != steps or (active and "spark" not in case):
             raise ValueError("expected one forward per step and requested attention mode")
-        if fields["qtip_selective"] != str(int(case == "6-select")):
+        if fields["qtip_selective"] != str(int(case.startswith("6-select"))):
             raise ValueError("unexpected selective unpack state")
+        if case not in BLOCKS and fields.get("qtip_block", "0") != "0":
+            raise ValueError("unexpected QTIP block mode in baseline")
+        if case in BLOCKS:
+            block = fields.get("qtip_block")
+            if (not result["qtip"] or block not in {"32", "64", "128", "256"} or
+                    BLOCKS[case] not in {"auto", block}):
+                raise ValueError("unconfirmed QTIP block mode")
+            chunk, rows = int(fields["qtip_chunk"]), int(fields["qtip_rows"])
+            if min(chunk, rows) < 1:
+                raise ValueError("invalid QTIP workload")
+            result.update(block=int(block), chunk=chunk, rows=rows,
+                          max_token_chunks=(rows + chunk - 1) // chunk)
         if case == "6-routes":
             result["routes"] = analyze(log.splitlines(), [])["total"]
-        result.update(spark_forwards=active, selective=case == "6-select")
+        result.update(spark_forwards=active, selective=case.startswith("6-select"))
     return result
 
 

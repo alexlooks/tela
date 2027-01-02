@@ -1494,10 +1494,11 @@ W4A8TilePath resolve_w4a8_tile_path(int tokens, const seppia::weights::MoeShape&
 }
 
 void quantize_asym_act(const __nv_bfloat16* x, int rows, int cols, bool use_rot, void* act_mem, std::int8_t*& out_i8,
-                       float*& out_scale, cudaStream_t stream) {
+                       float*& out_scale, cudaStream_t stream, bool reuse_activation) {
   const linear::int8::CodedBuf cb = linear::int8::coded_at(act_mem, rows, cols);
   out_i8 = cb.codes;
   out_scale = cb.scale;
+  if (reuse_activation) return;
   if (use_rot) {
     (void)linear::int8::quantize(linear::Input::plain, x, rows, cols, act_mem, stream);
   } else {
@@ -1669,7 +1670,8 @@ void unpack_down_asym_w4a8(const AsymW4A8Expert& expert, const seppia::weights::
 void wgemm_up_asym_w4a8_preunpacked(const AsymW4A8Expert& expert, const std::int8_t* w13_i8, const __nv_bfloat16* x,
                                     int tokens, const seppia::kernels::moe::RouteWork& work, __nv_bfloat16* act,
                                     void* act_ws, std::size_t act_ws_bytes, cudaStream_t stream,
-                                    std::optional<W4A8TilePath> tile_path) {
+                                    std::optional<W4A8TilePath> tile_path,
+                                    bool reuse_activation) {
   TELA_CHECK(tokens >= 0, "moe::wgemm_up_asym_w4a8_preunpacked: negative tokens");
   const seppia::weights::MoeShape& s = work.shape;
   validate_asym_up_shape(expert, s, "moe::wgemm_up_asym_w4a8_preunpacked", true);
@@ -1703,7 +1705,7 @@ void wgemm_up_asym_w4a8_preunpacked(const AsymW4A8Expert& expert, const std::int
   const bool use_rot = (expert.convrot_groupsize == linear::convrot::k_group_size);
   std::int8_t* x_i8 = nullptr;
   float* x_scale = nullptr;
-  quantize_asym_act(x, tokens, s.hidden, use_rot, act_ws, x_i8, x_scale, stream);
+  quantize_asym_act(x, tokens, s.hidden, use_rot, act_ws, x_i8, x_scale, stream, reuse_activation);
 
   const std::int64_t pairs = static_cast<std::int64_t>(tokens) * s.top_k;
   const std::int64_t row_tiles = tela::round_up((pairs + tr - 1) / tr + s.experts, std::int64_t{k_grid_tile_group});
@@ -1743,7 +1745,8 @@ void wgemm_up_asym_w4a8_preunpacked(const AsymW4A8Expert& expert, const std::int
 void wgemm_down_asym_w4a8_preunpacked(const AsymW4A8Expert& expert, const std::int8_t* w2_i8, const __nv_bfloat16* act,
                                       int tokens, const seppia::kernels::moe::RouteWork& work, __nv_bfloat16* down,
                                       void* act_ws, std::size_t act_ws_bytes, cudaStream_t stream,
-                                      std::optional<W4A8TilePath> tile_path) {
+                                      std::optional<W4A8TilePath> tile_path,
+                                      bool reuse_activation) {
   TELA_CHECK(tokens >= 0, "moe::wgemm_down_asym_w4a8_preunpacked: negative tokens");
   const seppia::weights::MoeShape& s = work.shape;
   validate_asym_down_shape(expert, s, "moe::wgemm_down_asym_w4a8_preunpacked", true);
@@ -1779,7 +1782,7 @@ void wgemm_down_asym_w4a8_preunpacked(const AsymW4A8Expert& expert, const std::i
   const bool use_rot = (expert.convrot_groupsize == linear::convrot::k_group_size);
   std::int8_t* act_i8 = nullptr;
   float* act_scale = nullptr;
-  quantize_asym_act(act, pairs, s.inter, use_rot, act_ws, act_i8, act_scale, stream);
+  quantize_asym_act(act, pairs, s.inter, use_rot, act_ws, act_i8, act_scale, stream, reuse_activation);
 
   const std::int64_t row_tiles =
       tela::round_up((static_cast<std::int64_t>(pairs) + tr - 1) / tr + s.experts, std::int64_t{k_grid_tile_group});
@@ -1860,7 +1863,8 @@ void wgemm_up_asym_w4a8_preunpacked_i8(const AsymW4A8Expert& expert, const std::
                                        const __nv_bfloat16* x, int tokens,
                                        const seppia::kernels::moe::RouteWork& work, void* act_i8_buf,
                                        std::size_t act_i8_bytes, void* act_ws, std::size_t act_ws_bytes,
-                                       cudaStream_t stream) {
+                                       cudaStream_t stream,
+                                       bool reuse_activation) {
   TELA_CHECK(tokens >= 0, "moe::wgemm_up_asym_w4a8_preunpacked_i8: negative tokens");
   const seppia::weights::MoeShape& s = work.shape;
   validate_asym_up_shape(expert, s, "moe::wgemm_up_asym_w4a8_preunpacked_i8", true);
@@ -1897,7 +1901,7 @@ void wgemm_up_asym_w4a8_preunpacked_i8(const AsymW4A8Expert& expert, const std::
   const bool use_rot = (expert.convrot_groupsize == linear::convrot::k_group_size);
   std::int8_t* x_i8 = nullptr;
   float* x_scale = nullptr;
-  quantize_asym_act(x, tokens, s.hidden, use_rot, act_ws, x_i8, x_scale, stream);
+  quantize_asym_act(x, tokens, s.hidden, use_rot, act_ws, x_i8, x_scale, stream, reuse_activation);
 
   const int tr = work.tile_rows > 0 ? work.tile_rows : seppia::kernels::moe::tile_rows(tokens);
   const std::int64_t sub_tiles = tela::round_up(

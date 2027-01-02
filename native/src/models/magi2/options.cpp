@@ -1,5 +1,6 @@
 #include "models/magi2/options.h"
 
+#include "models/magi2/kernels/qtip_plan.h"
 #include "core/json.h"
 #include "core/os.h"
 #include "core/parse.h"
@@ -552,6 +553,10 @@ FamilyExtras parse_extras(const engine::Options& opts, int max_blocks, bool vali
       ex.aspect_ratio = std::string(val);
     } else if (key == "moe-profile") {
       ex.moe_profile = parse::toggle(key, val, false);
+    } else if (key == "qtip-block") {
+      ex.qtip_block = val == "auto" ? -1 : val == "off" ? 0 : number<int>(key, val, val);
+      if (!tela::magi2::qtip::valid_block(ex.qtip_block))
+        throw parse::ValidationError("qtip-block expects off, auto, 32, 64, 128 or 256", "qtip-block");
     } else if (key == "qtip-selective") {
       ex.qtip_selective = parse::toggle(key, val, false);
     } else if (key == "tier1") {

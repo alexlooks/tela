@@ -19,7 +19,7 @@
 #include "kernels/norm/norm.h"
 #include "models/common/graph.h"
 #include "models/magi2/kernels/ops.h"
-#include "models/magi2/kernels/qtip.h"
+#include "models/magi2/kernels/qtip_block.h"
 #include "models/magi2/names.h"
 #include "models/magi2/options.h"
 #include "nn/ctx.h"
@@ -369,6 +369,7 @@ Dit& Dit::operator=(Dit&& other) noexcept {
   spark_perm_rows_ = std::exchange(other.spark_perm_rows_, 0);
   active_perm_rows_ = std::exchange(other.active_perm_rows_, 0);
   ring_slots_ = std::exchange(other.ring_slots_, 0);
+  qtip_block_ = std::exchange(other.qtip_block_, 0);
   moe_token_chunk_ = std::exchange(other.moe_token_chunk_, k_min_moe_token_chunk);
   layer_loras_ = std::move(other.layer_loras_);
   lora_generation_ = other.lora_generation_;
@@ -812,6 +813,7 @@ GraphKey Dit::make_graph_key(const ForwardInput& in, cudaStream_t stream) const 
   k.audio_out_ptr = reinterpret_cast<std::uintptr_t>(in.audio_out_f32);
   k.scratch_ptr = reinterpret_cast<std::uintptr_t>(scratch_arena_.at(0));
   k.scratch_bytes = scratch_arena_.capacity();
+  k.qtip_block = qtip_block_;
   k.moe_token_chunk = moe_token_chunk_;
   k.stream_ptr = reinterpret_cast<std::uintptr_t>(stream);
   k.skip_layer_mask = in.skip_layer_mask;
@@ -1638,6 +1640,31 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
                                                  mh.expert.asym.group_size)
                     : kmoe::W4A8FusedPath::none;
             const bool use_fused_i8 = (fused_path != kmoe::W4A8FusedPath::none);
+            if (qtip && qtip_block_ > 0) {
+              const tela::magi2::qtip::BlockedHead blocked(c, swork, moe_chunk, qtip_block_, use_fused_i8,
+                                                          eff_s > moe_chunk);
+              if (!measuring) {
+                const auto* mask = in.qtip_selective && masks ? masks + h * mask_words : nullptr;
+                for (int r0 = 0; r0 < eff_s; r0 += moe_chunk) {
+                  const int cnt = std::min(moe_chunk, eff_s - r0);
+                  const auto start = std::size_t(h) * eff_s + r0;
+                  swork.tile_rows = smoe::tile_rows(cnt);
+                  smoe::route(router_idx_all.data + start * top_k, cnt, swork, stream);
+                  const auto path = [&](int cols) {
+                    return kmoe::pick_w4a8_tile_path(cnt, top_k, n_exp, cols, profile_.facts.cc,
+                                                     profile_.facts.smem, swork.tile_rows);
+                  };
+                  blocked.run(asym, swork, routed_heads.data + start * d_head, cnt, mask, r0 != 0,
+                              stream, path(d_head), path(e_inter));
+                  smoe::combine(reinterpret_cast<const std::uint16_t*>(blocked.down),
+                                router_wts_all.data + start * top_k, cnt,
+                                reinterpret_cast<std::uint16_t*>(split_out.data + start * d_head), stream, sshape);
+                }
+              }
+              l13.release();
+              if (p2 != p13) l2.release();
+              continue;
+            }
             const nn::Workspace act_fused =
                 c.alloc_ws(use_fused_i8 ? kmoe::asym_w4a8_fused_act_bytes(sshape, moe_chunk) : 0u);
             auto act_d = use_fused_i8 ? nn::Tensor<__nv_bfloat16>{} : c.alloc<__nv_bfloat16>(moe_chunk * top_k, e_inter);

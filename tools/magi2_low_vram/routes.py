@@ -8,7 +8,7 @@ import re
 ROUTE = re.compile(r"eval=(\d+) step=(\d+) layer=(\d+) heads=(\d+) experts=(\d+) masks=([\da-fA-F]+)(?=\s|$)")
 
 
-def analyze(lines, slots, layers=range(2, 38), steps=6):
+def analyze(lines, slots, layers=range(2, 38), steps=6, visit=None):
     if any(n < 0 for n in slots):
         raise ValueError("negative cache capacity")
     caches = {n: OrderedDict() for n in slots}
@@ -38,6 +38,8 @@ def analyze(lines, slots, layers=range(2, 38), steps=6):
             if not mask or mask >> experts:
                 raise ValueError("empty or out-of-range mask")
             keys = [(layer, head, e) for e in range(experts) if mask & (1 << e)]
+            if visit:
+                visit(step, layer, head, heads, experts, keys)
             s = stats[layer]
             s["active"] += len(keys)
             s["possible"] += experts

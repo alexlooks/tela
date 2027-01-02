@@ -1,4 +1,5 @@
 #include "models/magi2/kernels/qtip.h"
+#include "models/magi2/kernels/qtip_plan.h"
 #include "models/magi2/kernels/qtip_pair.h"
 
 #include <cuda_fp8.h>
@@ -6,6 +7,18 @@
 
 namespace tela::magi2::qtip {
 namespace {
+
+__global__ void partition(const char* tiles, const int* count, int capacity, int block, int groups, char* output,
+                          int* counts) {
+  const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= capacity || i >= *count) return;
+  Tile tile;
+  memcpy(&tile, tiles + i * sizeof(Tile), sizeof(Tile));
+  if (tile.expert < 0 || tile.expert >= groups * block) return;
+  const int g = localize(tile, block);
+  const auto slot = std::size_t(g) * capacity + atomicAdd(counts + g, 1);
+  memcpy(output + slot * sizeof(Tile), &tile, sizeof(Tile));
+}
 
 __global__ void mark(const std::int32_t* routes, int pairs, int experts, std::uint32_t* masks) {
   __shared__ unsigned local[32];
@@ -22,10 +35,11 @@ __global__ void mark(const std::int32_t* routes, int pairs, int experts, std::ui
   if (tid < words && local[tid]) atomicOr(masks + blockIdx.y * words + tid, local[tid]);
 }
 
-template <int Cols, bool Select, bool Dot = false>
+template <int Cols, bool Select, bool Dot = false, bool Reuse = false>
 __global__ void unpack_rows(const std::uint8_t* codes, const std::uint8_t* relative, const float* table,
                             const float* channels, std::int8_t* output, float* scales, const std::uint32_t* mask,
-                            unsigned rows_per_expert, const std::int8_t* x = nullptr, std::int32_t* dots = nullptr) {
+                            unsigned rows_per_expert, const std::int8_t* x = nullptr, std::int32_t* dots = nullptr,
+                            float* row_steps = nullptr) {
   if constexpr (Select) {
     const unsigned expert = blockIdx.x / rows_per_expert;
     if (!(mask[expert >> 5] & (1u << (expert & 31)))) return;
@@ -48,14 +62,25 @@ __global__ void unpack_rows(const std::uint8_t* codes, const std::uint8_t* relat
     unpack_byte(j ? codes[pos - 1] : 0, codes[pos], table, static_cast<float>(scale), 1.f, values[n]);
 #pragma unroll
     for (int k = 0; k < 4; ++k) {
-      invalid |= (__float_as_uint(values[n][k]) & 0x7f800000u) == 0x7f800000u;
-      peak = fmaxf(peak, fabsf(values[n][k]));
+      if constexpr (!Reuse) {
+        invalid |= (__float_as_uint(values[n][k]) & 0x7f800000u) == 0x7f800000u;
+        peak = fmaxf(peak, fabsf(values[n][k]));
+      }
     }
   }
+  float step;
+  if constexpr (Reuse) {
+    step = row_steps[row];
+    invalid = step == 0.f;
+  } else {
 #pragma unroll
-  for (int delta = 16; delta; delta >>= 1) peak = fmaxf(peak, __shfl_down_sync(0xffffffffu, peak, delta));
-  if ((tid & 31) == 0) maxima[tid / 32] = peak;
-  if (__syncthreads_or(invalid)) {
+    for (int delta = 16; delta; delta >>= 1) peak = fmaxf(peak, __shfl_down_sync(0xffffffffu, peak, delta));
+    if ((tid & 31) == 0) maxima[tid / 32] = peak;
+    invalid = __syncthreads_or(invalid);
+    step = invalid ? 0.f : fmaxf(fmaxf(maxima[0], maxima[1]), fmaxf(maxima[2], maxima[3])) / 127.f;
+    if (row_steps && tid == 0) row_steps[row] = step;
+  }
+  if (invalid) {
     if (tid == 0) scales[row] = __uint_as_float(0x7fc00000u);
     if constexpr (Dot) {
       if (!tid) dots[row] = 0;
@@ -63,7 +88,6 @@ __global__ void unpack_rows(const std::uint8_t* codes, const std::uint8_t* relat
       for (int k = tid; k < Cols; k += threads) output[row * Cols + k] = 0;
     return;
   }
-  const float step = fmaxf(fmaxf(maxima[0], maxima[1]), fmaxf(maxima[2], maxima[3])) / 127.f;
   if (tid == 0) scales[row] = step * channels[row];
   int sum = 0;
 #pragma unroll
@@ -91,6 +115,17 @@ __global__ void unpack_rows(const std::uint8_t* codes, const std::uint8_t* relat
 
 }
 
+cudaError_t partition_tiles(const void* tiles, const int* count, int capacity, int block, int groups, void* output,
+                            int* counts, cudaStream_t stream) {
+  if (!tiles || !count || !output || !counts || capacity <= 0 || block <= 0 || block > 256 || groups <= 0 || groups > 8)
+    return cudaErrorInvalidValue;
+  auto status = cudaMemsetAsync(counts, 0, sizeof(int) * groups, stream);
+  if (status != cudaSuccess) return status;
+  partition<<<(unsigned(capacity) + 255) / 256, 256, 0, stream>>>(static_cast<const char*>(tiles), count, capacity,
+                                                                  block, groups, static_cast<char*>(output), counts);
+  return cudaGetLastError();
+}
+
 cudaError_t mark_experts(const std::int32_t* routes, int heads, int pairs, int experts, std::uint32_t* masks,
                          cudaStream_t stream) {
   if (!routes || !masks || heads <= 0 || heads > 65535 || experts <= 0 || experts > 1024 || pairs <= 0)
@@ -102,24 +137,32 @@ cudaError_t mark_experts(const std::int32_t* routes, int heads, int pairs, int e
 
 cudaError_t unpack_i8(const std::uint8_t* codes, const std::uint8_t* relative, const float* table,
                       const float* channels, std::size_t rows, int cols, std::int8_t* output, float* scales,
-                      cudaStream_t stream, const std::uint32_t* mask, int rows_per_expert) {
+                      cudaStream_t stream, const std::uint32_t* mask, int rows_per_expert, float* row_steps,
+                      bool reuse_steps) {
+  if (reuse_steps && !row_steps) return cudaErrorInvalidValue;
   if (!codes || !relative || !table || !channels || !output || !scales || !rows || rows > 0x7fffffff)
     return cudaErrorInvalidValue;
   if (reinterpret_cast<std::uintptr_t>(output) % alignof(char4)) return cudaErrorInvalidValue;
   if (mask && (rows_per_expert <= 0 || rows % rows_per_expert != 0)) return cudaErrorInvalidValue;
   const unsigned grid = static_cast<unsigned>(rows);
+  auto launch = [&]<int Cols, bool Select>() {
+    if (reuse_steps)
+      unpack_rows<Cols, Select, false, true><<<grid, 128, 0, stream>>>(
+          codes, relative, table, channels, output, scales, mask, rows_per_expert, nullptr, nullptr, row_steps);
+    else
+      unpack_rows<Cols, Select><<<grid, 128, 0, stream>>>(codes, relative, table, channels, output, scales, mask,
+                                                          rows_per_expert, nullptr, nullptr, row_steps);
+  };
   if (cols == 512) {
     if (mask)
-      unpack_rows<512, true>
-          <<<grid, 128, 0, stream>>>(codes, relative, table, channels, output, scales, mask, rows_per_expert);
+      launch.operator()<512, true>();
     else
-      unpack_rows<512, false><<<grid, 128, 0, stream>>>(codes, relative, table, channels, output, scales, nullptr, 0);
+      launch.operator()<512, false>();
   } else if (cols == 2048) {
     if (mask)
-      unpack_rows<2048, true>
-          <<<grid, 128, 0, stream>>>(codes, relative, table, channels, output, scales, mask, rows_per_expert);
+      launch.operator()<2048, true>();
     else
-      unpack_rows<2048, false><<<grid, 128, 0, stream>>>(codes, relative, table, channels, output, scales, nullptr, 0);
+      launch.operator()<2048, false>();
   } else
     return cudaErrorInvalidValue;
   return cudaGetLastError();

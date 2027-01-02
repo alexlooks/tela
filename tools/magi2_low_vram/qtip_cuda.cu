@@ -1,5 +1,6 @@
 #include <cuda_runtime.h>
 #include "models/magi2/kernels/qtip.h"
+#include "models/magi2/kernels/qtip_plan.h"
 
 #include "qtip.h"
 #include <algorithm>
@@ -20,6 +21,33 @@ struct Buffer {
   Buffer(const Buffer&) = delete;
   Buffer& operator=(const Buffer&) = delete;
 };
+
+void verify_partition() {
+  using namespace tela::magi2::qtip;
+  constexpr int capacity = 515;
+  Buffer<Tile> source(capacity), dest(8 * capacity);
+  Buffer<int> count(1), sizes(8);
+  for (int i = 0; i < capacity; ++i) source.ptr[i] = {(i * 37) % 256, i, i + 1, -1};
+  for (const int block : {32, 64, 128, 256}) {
+    for (const int n : {capacity, 0, 1, 257}) {
+      *count.ptr = n;
+      checked(partition_tiles(source.ptr, count.ptr, capacity, block, 256 / block, dest.ptr, sizes.ptr, nullptr));
+      checked(cudaDeviceSynchronize());
+      std::vector<int> seen(n);
+      for (int g = 0; g < 256 / block; ++g) {
+        if (sizes.ptr[g] < 0 || sizes.ptr[g] > n) throw std::runtime_error("bad tile count");
+        for (int j = 0; j < sizes.ptr[g]; ++j) {
+          auto tile = dest.ptr[g * capacity + j];
+          const int i = tile.pair_begin;
+          if (i < 0 || i >= n || seen[i]++ || tile.expert < 0 || tile.expert >= block ||
+              tile.expert + g * block != source.ptr[i].expert || tile.pairs != i + 1 || tile.pad != -1)
+            throw std::runtime_error("partition mismatch");
+        }
+      }
+      if (std::find(seen.begin(), seen.end(), 0) != seen.end()) throw std::runtime_error("missing tile");
+    }
+  }
+}
 
 void verify(int cols) {
   constexpr int rows = 256;
@@ -82,6 +110,39 @@ void verify(int cols) {
     for (int j = i * cols; j < (i + 1) * cols; ++j)
       if (output.ptr[j] != (hit ? full[j] : -128)) throw std::runtime_error("selective row mismatch");
   }
+  Buffer<float> steps(rows);
+  cudaStream_t stream{};
+  cudaGraph_t graph{};
+  cudaGraphExec_t exec{};
+  checked(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+  checked(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
+  checked(cudaMemsetAsync(masks.ptr, 0, 8 * sizeof(unsigned), stream));
+  checked(tela::magi2::qtip::mark_experts(routes.ptr, 1, 513, 256, masks.ptr, stream));
+  for (const bool reuse : {false, true}) {
+    checked(cudaMemsetAsync(output.ptr, 0x80, rows * cols, stream));
+    for (int i = 0; i < rows; i += 32)
+      checked(tela::magi2::qtip::unpack_i8(data.ptr + i * stride, rel.ptr + i * cols / 64, lut.ptr, channel.ptr + i, 32,
+                                           cols, output.ptr + i * cols, scale.ptr + i, stream, masks.ptr + i / 32, 1,
+                                           steps.ptr + i, reuse));
+  }
+  checked(cudaStreamEndCapture(stream, &graph));
+  checked(cudaGraphInstantiateWithFlags(&exec, graph, 0));
+  for (int last : {255, 63, 64, 127}) {
+    routes.ptr[512] = last;
+    std::fill_n(scale.ptr, rows, -1.f);
+    std::fill_n(steps.ptr, rows, 0.f);
+    checked(cudaGraphLaunch(exec, stream));
+    checked(cudaStreamSynchronize(stream));
+    for (int i = 0; i < rows; ++i) {
+      const bool hit = i == 0 || i == 31 || i == 32 || i == last;
+      if (scale.ptr[i] != (hit ? scales[i] : -1.f)) throw std::runtime_error("row step scale mismatch");
+      for (int j = i * cols; j < (i + 1) * cols; ++j)
+        if (output.ptr[j] != (hit ? full[j] : -128)) throw std::runtime_error("row step code mismatch");
+    }
+  }
+  checked(cudaGraphExecDestroy(exec));
+  checked(cudaGraphDestroy(graph));
+  checked(cudaStreamDestroy(stream));
   rel.ptr[0] = 127;
   checked(
       tela::magi2::qtip::unpack_i8(data.ptr, rel.ptr, lut.ptr, channel.ptr, 1, cols, output.ptr, scale.ptr, nullptr));
@@ -93,6 +154,7 @@ void verify(int cols) {
 }
 
 int main() try {
+  verify_partition();
   verify(512);
   verify(2048);
 } catch (const std::exception& e) {

@@ -1,4 +1,5 @@
 #include "qtip.h"
+#include "models/magi2/kernels/qtip_plan.h"
 #include "models/magi2/kernels/qtip_pair.h"
 #include "models/magi2/config.h"
 #include <cstring>
@@ -20,6 +21,24 @@ std::vector<T> read_prefix(const std::filesystem::path& path, std::size_t count)
   std::ifstream file(path, std::ios::binary);
   if (!file.read(reinterpret_cast<char*>(data.data()), count * sizeof(T))) throw std::runtime_error(path.string());
   return data;
+}
+
+void test_blocks() {
+  namespace plan = tela::magi2::qtip;
+  constexpr std::size_t gib = 1ull << 30;
+  check(plan::resolve_block(0, 8 * gib) == 0);
+  check(plan::resolve_block(64, 16 * gib) == 64);
+  check(!plan::valid_block(16) && !plan::valid_block(512));
+  for (int block : {32, 64, 128, 256}) {
+    const int budget = block == 32 ? 8 : block == 64 ? 10 : block == 128 ? 12 : 16;
+    check(plan::valid_block(block) && plan::resolve_block(-1, budget * gib) == block);
+    for (int expert = 0; expert < 256; ++expert) {
+      plan::Tile tile{expert, 3 * expert, 3, -1};
+      const int group = plan::localize(tile, block);
+      check(group >= 0 && group < 256 / block && tile.expert >= 0 && tile.expert < block);
+      check(group * block + tile.expert == expert && tile.pair_begin == 3 * expert && tile.pairs == 3 && tile.pad == -1);
+    }
+  }
 }
 
 void test() {
@@ -125,6 +144,7 @@ void sample_head(const tela::Safetensors& st, const m::Config& cfg, double rms) 
 
 int main(int argc, char** argv) try {
   if (argc > 2) throw std::invalid_argument("expected a sample directory or the reference checkpoint");
+  test_blocks();
   test();
   if (argc == 2) {
     const std::filesystem::path dir(argv[1]);

@@ -18,7 +18,7 @@
 #include "models/magi2/config.h"
 #include "models/magi2/dit_weights.h"
 #include "models/magi2/kernels/ops.h"
-#include "models/magi2/kernels/qtip.h"
+#include "models/magi2/kernels/qtip_block.h"
 #include "models/magi2/quantize.h"
 
 #include <seppia_shim/dense.h>
@@ -1119,6 +1119,7 @@ void test_preunpacked_moe(DitWeights& w, const Config& cfg, cudaStream_t stream,
   const int head = qtip ? 1 : 0;
   auto mh = w.bind_moe_head(1, head, w.resident_ptr(lp1.moe_w13_piece(head)), w.resident_ptr(lp1.moe_w2_piece(head)));
   auto& a = mh.expert.asym;
+  const auto packed = a;
   require(mh.expert.w13_is_asym_w4a8 && mh.expert.w2_is_asym_w4a8, "MoE binding mismatch");
   if (qtip) {
     require(a.w13_bits == 2 && a.w2_bits == 2 && a.group_size == 64 && a.convrot_groupsize == 256,
@@ -1291,6 +1292,28 @@ void test_preunpacked_moe(DitWeights& w, const Config& cfg, cudaStream_t stream,
       fused.resize(h_down.size());
       CUDA_CHECK(cudaMemcpyAsync(fused.data(), d_down.at(0), fused.size() * 2u, cudaMemcpyDeviceToHost, stream));
       CUDA_CHECK(cudaStreamSynchronize(stream));
+    }
+  }
+  if (qtip) {
+    for (const bool fuse : {false, true}) {
+      if (fuse && fused.empty()) continue;
+      const auto& expected = fuse ? fused : h_down;
+      for (const int block : {1, 2, 4}) {
+        auto measure = nn::Ctx::measure();
+        tela::magi2::qtip::BlockedHead plan(measure, work, tok, block, fuse, true);
+        Arena scratch;
+        scratch.resize(measure.total_bytes());
+        auto ctx = nn::Ctx::over(scratch.at(0), measure.total_bytes(), stream);
+        tela::magi2::qtip::BlockedHead blocked(ctx, work, tok, block, fuse, true);
+        for (const bool reuse : {false, true}) {
+          std::vector<std::uint16_t> result(expected.size());
+          CUDA_CHECK(cudaMemsetAsync(blocked.down, 0xff, result.size() * 2, stream));
+          blocked.run(packed, work, reinterpret_cast<const __nv_bfloat16*>(d_mx.at(0)), tok, nullptr, reuse, stream);
+          CUDA_CHECK(cudaMemcpyAsync(result.data(), blocked.down, result.size() * 2, cudaMemcpyDeviceToHost, stream));
+          CUDA_CHECK(cudaStreamSynchronize(stream));
+          require(result == expected, "QTIP blocked MoE differs from full-head output");
+        }
+      }
     }
   }
   double fused_dot = 0.0, fused_norm = 0.0;
