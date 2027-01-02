@@ -10,6 +10,8 @@
 #include "kernels/linear/convrot.h"
 #include "kernels/linear/linear.h"
 #include "kernels/moe/moe.h"
+#include "kernels/moe/qtip_pair.h"
+#include <cuda_fp8.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -897,13 +899,40 @@ __device__ __forceinline__ void mma_step_down_n64(std::int32_t (&acc)[4][2][4], 
   }
 }
 
-template <bool kSplit, bool kConvRot>
-__global__ void __launch_bounds__(k_threads, 2)
-wgemm_up_asym_i8_m64_n256_fused_kernel(const std::int8_t* __restrict__ x_i8, const float* __restrict__ x_scale,
-                                       const std::int8_t* __restrict__ w13_i8,
-                                       const float* __restrict__ w13_s_channel, seppia::kernels::moe::RouteWork work,
-                                       std::int8_t* __restrict__ act_i8_out, float* __restrict__ act_scale_out,
-                                       std::size_t total_pairs) {
+// Decode a 16-column fragment directly into the swizzled MMA staging tile.
+// The previous byte participates even across 16/64-column boundaries.
+struct QtipRows {
+  const std::uint8_t* codes;
+  const std::uint8_t* relative;
+  const float* table;
+  const float* steps;
+
+  __device__ __forceinline__ uint4 load(std::size_t row, int cols, int col) const {
+    const auto pos = row * (cols / 4) + col / 4;
+    const float step = steps[row];
+    if (step == 0.f) return make_uint4(0, 0, 0, 0);
+    __nv_fp8_e4m3 rel;
+    rel.__x = relative[pos / 16];
+    const unsigned word = __ldg(reinterpret_cast<const unsigned*>(codes + pos));
+    unsigned prev = col ? codes[pos - 1] : 0;
+    unsigned packed[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const unsigned cur = (word >> (8 * j)) & 255u;
+      packed[j] = qtip::pack_four(prev, cur, table, static_cast<float>(rel), step);
+      prev = cur;
+    }
+    return make_uint4(packed[0], packed[1], packed[2], packed[3]);
+  }
+};
+
+template <bool kSplit, bool kConvRot, bool Direct = false>
+__global__ void __launch_bounds__(k_threads, Direct ? 1 : 2)
+    wgemm_up_asym_i8_m64_n256_fused_kernel(const std::int8_t* __restrict__ x_i8, const float* __restrict__ x_scale,
+                                           const std::int8_t* __restrict__ w13_i8,
+                                           const float* __restrict__ w13_s_channel,
+                                           seppia::kernels::moe::RouteWork work, std::int8_t* __restrict__ act_i8_out,
+                                           float* __restrict__ act_scale_out, std::size_t total_pairs, QtipRows qtip) {
   constexpr int k_mt = 2;
   extern __shared__ __align__(128) std::uint8_t dyn_smem[];
   __shared__ float s_x_scale[k_tm64];
@@ -932,7 +961,7 @@ wgemm_up_asym_i8_m64_n256_fused_kernel(const std::int8_t* __restrict__ x_i8, con
   const int c_ld = tid & 3;
   const int n0 = n_tile * k_fused_group;
   const std::size_t exp_rows = static_cast<std::size_t>(2 * inter);
-  const std::int8_t* w_exp = w13_i8 + static_cast<std::size_t>(tile.expert) * exp_rows * hidden;
+  const std::int8_t* w_exp = Direct ? nullptr : w13_i8 + static_cast<std::size_t>(tile.expert) * exp_rows * hidden;
   const int k_steps = (hidden + k_bk - 1) / k_bk;
 
 #pragma unroll 1
@@ -969,8 +998,16 @@ wgemm_up_asym_i8_m64_n256_fused_kernel(const std::int8_t* __restrict__ x_i8, con
         const int bytes_a = (r0_ld < n_rows && kb < hidden) ? 16 : 0;
         const int bytes_b = (kb < hidden) ? 16 : 0;
         cp_async16(a_dst, x_i8 + static_cast<std::size_t>(tok_a) * hidden + (bytes_a ? kb : 0), bytes_a);
-        cp_async16(b_stage + swz_a, w_exp + static_cast<std::size_t>(w_row_g) * hidden + (bytes_b ? kb : 0), bytes_b);
-        cp_async16(b_stage + swz_bu, w_exp + static_cast<std::size_t>(w_row_u) * hidden + (bytes_b ? kb : 0), bytes_b);
+        if constexpr (Direct) {
+          auto* dst = dyn_smem + k_m128_stages * k_m64_a_stage_bytes + stage * k_m64_b_stage_bytes;
+          const auto base = std::size_t(tile.expert) * exp_rows;
+          *reinterpret_cast<uint4*>(dst + swz_a) = qtip.load(base + w_row_g, hidden, kb);
+          *reinterpret_cast<uint4*>(dst + swz_bu) = qtip.load(base + w_row_u, hidden, kb);
+        } else {
+          cp_async16(b_stage + swz_a, w_exp + static_cast<std::size_t>(w_row_g) * hidden + (bytes_b ? kb : 0), bytes_b);
+          cp_async16(b_stage + swz_bu, w_exp + static_cast<std::size_t>(w_row_u) * hidden + (bytes_b ? kb : 0),
+                     bytes_b);
+        }
       };
 
       std::int32_t acc_g[k_mt][2][4];
@@ -1341,15 +1378,15 @@ wgemm_down_asym_i8_m128_n64_g256_kernel(const std::int8_t* __restrict__ act_i8, 
   }
 }
 
-template <bool kPerExpert, bool kGroup16>
-__global__ void __launch_bounds__(k_threads, 2)
-wgemm_down_asym_w4_m128_n64_g256_kernel(const std::int8_t* __restrict__ act_i8, const float* __restrict__ act_scale,
-                                        const std::uint8_t* __restrict__ w2_codes,
-                                        const float* __restrict__ w2_codebook,
-                                        const std::uint8_t* __restrict__ w2_s_rel,
-                                        const float* __restrict__ w2_s_channel, int group_size,
-                                        seppia::kernels::moe::RouteWork work, __nv_bfloat16* __restrict__ down_out,
-                                        std::size_t total_pairs) {
+template <bool kPerExpert, bool kGroup16, bool Direct = false>
+__global__ void __launch_bounds__(k_threads, Direct ? 1 : 2)
+    wgemm_down_asym_w4_m128_n64_g256_kernel(const std::int8_t* __restrict__ act_i8, const float* __restrict__ act_scale,
+                                            const std::uint8_t* __restrict__ w2_codes,
+                                            const float* __restrict__ w2_codebook,
+                                            const std::uint8_t* __restrict__ w2_s_rel,
+                                            const float* __restrict__ w2_s_channel, int group_size,
+                                            seppia::kernels::moe::RouteWork work, __nv_bfloat16* __restrict__ down_out,
+                                            std::size_t total_pairs, const float* steps) {
   constexpr int k_mt = 4;
   extern __shared__ __align__(128) std::uint8_t dyn_smem[];
   __shared__ float sh_e4m3[256];
@@ -1369,15 +1406,16 @@ wgemm_down_asym_w4_m128_n64_g256_kernel(const std::int8_t* __restrict__ act_i8, 
   if (tile.pairs <= 0) return;
 
   const int tid = static_cast<int>(threadIdx.x);
-  sh_e4m3[tid] = linear::asym_w4a8::decode_e4m3fn_f32(static_cast<std::uint8_t>(tid));
-  if (tid < linear::asym_w4a8::k_codebook_size) {
-    const float* cb_src = kPerExpert ? (w2_codebook + static_cast<std::size_t>(tile.expert) *
-                                                          linear::asym_w4a8::k_codebook_size)
-                                     : w2_codebook;
-    sh_cb[tid] = __ldg(cb_src + tid);
+  if constexpr (!Direct) {
+    sh_e4m3[tid] = linear::asym_w4a8::decode_e4m3fn_f32(static_cast<std::uint8_t>(tid));
+    if (tid < linear::asym_w4a8::k_codebook_size) {
+      const float* cb_src =
+          kPerExpert ? (w2_codebook + static_cast<std::size_t>(tile.expert) * linear::asym_w4a8::k_codebook_size)
+                     : w2_codebook;
+      sh_cb[tid] = __ldg(cb_src + tid);
+    }
+    __syncthreads();
   }
-  __syncthreads();
-
   const int n0 = n_tile * k_tn_down64;
   const int k_steps = inter / k_bk;
   const int half_k = inter >> 1;
@@ -1410,11 +1448,15 @@ wgemm_down_asym_w4_m128_n64_g256_kernel(const std::int8_t* __restrict__ act_i8, 
         const std::size_t row_g =
             static_cast<std::size_t>(tile.expert) * static_cast<std::size_t>(hidden) + static_cast<std::size_t>(gn);
         const int g16 = (ks << 2) + c_ld;
-        const int sr_idx = kGroup16 ? g16 : ((g16 << 4) / group_size);
-        const float sr = sh_e4m3[__ldg(w2_s_rel + row_g * static_cast<std::size_t>(s_rel_cols) + sr_idx)];
-        const uint2 raw =
-            __ldg(reinterpret_cast<const uint2*>(w2_codes + row_g * static_cast<std::size_t>(half_k) + (g16 << 3)));
-        w16 = linear::asym_w4a8::unpack_group16_to_i8x16(raw, sh_cb, sr);
+        if constexpr (Direct) {
+          w16 = QtipRows{w2_codes, w2_s_rel, w2_codebook, steps}.load(row_g, inter, g16 * 16);
+        } else {
+          const int sr_idx = kGroup16 ? g16 : ((g16 << 4) / group_size);
+          const float sr = sh_e4m3[__ldg(w2_s_rel + row_g * static_cast<std::size_t>(s_rel_cols) + sr_idx)];
+          const uint2 raw =
+              __ldg(reinterpret_cast<const uint2*>(w2_codes + row_g * static_cast<std::size_t>(half_k) + (g16 << 3)));
+          w16 = linear::asym_w4a8::unpack_group16_to_i8x16(raw, sh_cb, sr);
+        }
       }
       auto* b_dst = reinterpret_cast<uint4*>(
           dyn_smem + k_sb_off + static_cast<std::size_t>(stage) * k_dn64_b_stage_bytes + swz0);
@@ -1859,12 +1901,10 @@ void wgemm_down_asym_w4a8(const AsymW4A8Expert& expert, const __nv_bfloat16* act
   wgemm_down_asym_w4a8_preunpacked(expert, w2_i8, act, tokens, work, down, workspace, q_bytes, stream, tile_path);
 }
 
-void wgemm_up_asym_w4a8_preunpacked_i8(const AsymW4A8Expert& expert, const std::int8_t* w13_i8,
-                                       const __nv_bfloat16* x, int tokens,
-                                       const seppia::kernels::moe::RouteWork& work, void* act_i8_buf,
+void wgemm_up_asym_w4a8_preunpacked_i8(const AsymW4A8Expert& expert, const std::int8_t* w13_i8, const __nv_bfloat16* x,
+                                       int tokens, const seppia::kernels::moe::RouteWork& work, void* act_i8_buf,
                                        std::size_t act_i8_bytes, void* act_ws, std::size_t act_ws_bytes,
-                                       cudaStream_t stream,
-                                       bool reuse_activation) {
+                                       cudaStream_t stream, bool reuse_activation, const float* qtip_steps) {
   TELA_CHECK(tokens >= 0, "moe::wgemm_up_asym_w4a8_preunpacked_i8: negative tokens");
   const seppia::weights::MoeShape& s = work.shape;
   validate_asym_up_shape(expert, s, "moe::wgemm_up_asym_w4a8_preunpacked_i8", true);
@@ -1872,6 +1912,12 @@ void wgemm_up_asym_w4a8_preunpacked_i8(const AsymW4A8Expert& expert, const std::
              "moe::wgemm_up_asym_w4a8_preunpacked_i8: inter must be a multiple of 256");
   if (tokens == 0) return;
 
+  if (qtip_steps) {
+    TELA_CHECK(expert.w13_bits == 2 && expert.group_size == 64 && expert.w13_codes && expert.w13_codebook &&
+                   expert.w13_s_rel && s.hidden == 512 && s.inter == 2048 && expert.convrot_groupsize == 256,
+               "invalid direct QTIP up projection");
+    w13_i8 = reinterpret_cast<const std::int8_t*>(expert.w13_codes);
+  }
   TELA_CHECK(x != nullptr && act_i8_buf != nullptr && w13_i8 != nullptr && expert.w13_s_channel != nullptr,
              "moe::wgemm_up_asym_w4a8_preunpacked_i8: null pointer");
   TELA_CHECK(work.tiles_n != nullptr && work.tiles != nullptr && work.pair_token != nullptr,
@@ -1886,7 +1932,7 @@ void wgemm_up_asym_w4a8_preunpacked_i8(const AsymW4A8Expert& expert, const std::
   const std::size_t x_bytes = checked::mul(checked::mul(tokens, s.hidden), sizeof(__nv_bfloat16));
   const std::size_t fused_bytes = asym_w4a8_fused_act_bytes(s, tokens);
   const std::size_t q_bytes = asym_w4a8_up_act_workspace_bytes(s, tokens);
-  const std::size_t w_bytes = asym_w4a8_up_unpacked_bytes(s);
+  const std::size_t w_bytes = asym_w4a8_up_unpacked_bytes(s) / (qtip_steps ? 4 : 1);
   TELA_CHECK(fused_bytes > 0u && act_i8_bytes >= fused_bytes,
              "moe::wgemm_up_asym_w4a8_preunpacked_i8: insufficient act_i8_buf");
   TELA_CHECK(act_ws != nullptr && act_ws_bytes >= q_bytes && is_aligned16(act_ws),
@@ -1915,15 +1961,21 @@ void wgemm_up_asym_w4a8_preunpacked_i8(const AsymW4A8Expert& expert, const std::
   auto* act_scale = reinterpret_cast<float*>(static_cast<std::uint8_t*>(act_i8_buf) + codes_b);
 
   const bool is_split = (expert.gate_up == seppia::weights::GateUpLayout::split);
-  auto launch = [&]<bool kS, bool kR>() {
-    const int dev = kernels::configure_smem<wgemm_up_asym_i8_m64_n256_fused_kernel<kS, kR>, true>(
+  auto launch = [&]<bool kS, bool kR, bool Direct = false>() {
+    const int dev = kernels::configure_smem<wgemm_up_asym_i8_m64_n256_fused_kernel<kS, kR, Direct>, true>(
         static_cast<int>(k_w4a8_fused_dyn_smem_bytes));
     TELA_CHECK(dev >= 0, "moe::wgemm_up_asym_w4a8_preunpacked_i8: configure_smem failed");
-    wgemm_up_asym_i8_m64_n256_fused_kernel<kS, kR>
+    wgemm_up_asym_i8_m64_n256_fused_kernel<kS, kR, Direct>
         <<<static_cast<unsigned>(grid_x), k_threads, k_w4a8_fused_dyn_smem_bytes, stream>>>(
-            x_i8, x_scale, w13_i8, expert.w13_s_channel, work, act_i8, act_scale, static_cast<std::size_t>(pairs));
+            x_i8, x_scale, w13_i8, expert.w13_s_channel, work, act_i8, act_scale, static_cast<std::size_t>(pairs),
+            QtipRows{expert.w13_codes, expert.w13_s_rel, expert.w13_codebook, qtip_steps});
   };
-  if (is_split) {
+  if (qtip_steps) {
+    if (is_split)
+      launch.template operator()<true, true, true>();
+    else
+      launch.template operator()<false, true, true>();
+  } else if (is_split) {
     if (use_rot) launch.template operator()<true, true>();
     else launch.template operator()<true, false>();
   } else {
@@ -1961,6 +2013,26 @@ void wgemm_down_asym_w4a8_preunpacked_i8(const AsymW4A8Expert& expert, const std
   CUDA_CHECK(cudaGetLastError());
 }
 
+void wgemm_down_qtip_i8(const AsymW4A8Expert& expert, const float* steps, const void* act_i8_buf,
+                        std::size_t act_i8_bytes, int tokens, const seppia::kernels::moe::RouteWork& work,
+                        __nv_bfloat16* down, cudaStream_t stream) {
+  const auto& s = work.shape;
+  validate_asym_down_shape(expert, s, "QTIP down", true);
+  TELA_CHECK(tokens > 0 && steps && expert.w2_bits == 2 && expert.group_size == 64 && expert.w2_codes &&
+                 expert.w2_codebook && expert.w2_s_rel && s.hidden == 512 && s.inter == 2048 &&
+                 (reinterpret_cast<std::uintptr_t>(expert.w2_codes) & 3u) == 0u,
+             "invalid direct QTIP down projection");
+  const auto ln = prepare_fused_down_launch(expert, act_i8_buf, act_i8_bytes, tokens, work, down, "QTIP down");
+  const int dev = kernels::configure_smem<wgemm_down_asym_w4_m128_n64_g256_kernel<false, false, true>, true>(
+      static_cast<int>(k_w4a8_fused_dyn_smem_bytes));
+  TELA_CHECK(dev >= 0, "QTIP down: configure_smem failed");
+  wgemm_down_asym_w4_m128_n64_g256_kernel<false, false, true>
+      <<<ln.grid_x, k_threads, k_w4a8_fused_dyn_smem_bytes, stream>>>(
+          ln.act_i8, ln.act_scale, expert.w2_codes, expert.w2_codebook, expert.w2_s_rel, expert.w2_s_channel,
+          expert.group_size, work, down, static_cast<std::size_t>(ln.pairs), steps);
+  CUDA_CHECK(cudaGetLastError());
+}
+
 void wgemm_down_asym_w4a8_direct_i8(const AsymW4A8Expert& expert, const void* act_i8_buf, std::size_t act_i8_bytes,
                                     int tokens, const seppia::kernels::moe::RouteWork& work, __nv_bfloat16* down,
                                     cudaStream_t stream) {
@@ -1988,10 +2060,9 @@ void wgemm_down_asym_w4a8_direct_i8(const AsymW4A8Expert& expert, const void* ac
     const int dev = kernels::configure_smem<wgemm_down_asym_w4_m128_n64_g256_kernel<kPE, kG16>, true>(
         static_cast<int>(k_w4a8_fused_dyn_smem_bytes));
     TELA_CHECK(dev >= 0, "moe::wgemm_down_asym_w4a8_direct_i8: configure_smem failed");
-    wgemm_down_asym_w4_m128_n64_g256_kernel<kPE, kG16>
-        <<<ln.grid_x, k_threads, k_w4a8_fused_dyn_smem_bytes, stream>>>(
-            ln.act_i8, ln.act_scale, expert.w2_codes, expert.w2_codebook, expert.w2_s_rel, expert.w2_s_channel,
-            expert.group_size, work, down, static_cast<std::size_t>(ln.pairs));
+    wgemm_down_asym_w4_m128_n64_g256_kernel<kPE, kG16><<<ln.grid_x, k_threads, k_w4a8_fused_dyn_smem_bytes, stream>>>(
+        ln.act_i8, ln.act_scale, expert.w2_codes, expert.w2_codebook, expert.w2_s_rel, expert.w2_s_channel,
+        expert.group_size, work, down, static_cast<std::size_t>(ln.pairs), nullptr);
   };
   if (expert.codebook_per_expert) {
     if (g16) launch.template operator()<true, true>();

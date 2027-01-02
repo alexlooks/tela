@@ -201,6 +201,7 @@ struct VramPlanInput {
   bool allow_resident_weights = true;
   double pcie_gbps = vram::k_default_pcie_gbps;
   double piece_compute_ms = k_piece_compute_ms;
+  int prefetch_extra = -1;
 };
 
 struct VramPlan {
@@ -298,7 +299,10 @@ inline VramPlan plan_vram(const VramPlanInput& in) {
   }
 
   const int min_s = std::clamp(in.min_ring_slots, 1, n_pieces);
-  const int plus_s = std::min(min_s + 1, n_pieces);
+  const double ratio = double(slot_bytes) / (std::max(0.1, in.pcie_gbps) * 1e6 * std::max(0.01, in.piece_compute_ms));
+  const int extra = in.prefetch_extra == -2 ? static_cast<int>(std::min(3., ratio))
+                                            : std::clamp(in.prefetch_extra == -1 ? 1 : in.prefetch_extra, 0, 3);
+  const int plus_s = std::min(min_s + extra, n_pieces);
   const std::size_t ring_min = ring_arena_bytes(min_s, slot_bytes, in.upload_scratch_bytes, align);
 
   int stream_chunk = k_min_moe_token_chunk;
@@ -378,6 +382,17 @@ inline VramPlan plan_vram(const VramPlanInput& in) {
   out.all_resident = false;
   out.ring_slots = opt_slots[idx];
   out.ring_bytes = opt_ring[idx];
+  // Explicit experiments trade resident bytes for more in-flight uploads, preserving the minimum token workspace.
+  if (in.prefetch_extra != -1) {
+    for (int slots = plus_s; slots > min_s; --slots) {
+      const auto bytes = ring_arena_bytes(slots, slot_bytes, in.upload_scratch_bytes, align);
+      if (vram::sat_add(vram::sat_add(in.fixed_work_bytes, stream_scratch), bytes) <= in.total_usable_bytes) {
+        out.ring_slots = slots;
+        out.ring_bytes = bytes;
+        break;
+      }
+    }
+  }
   if (in.allow_resident_weights) {
     out.moe_token_chunk = stream_chunk;
     out.dit_scratch_bytes = stream_scratch;

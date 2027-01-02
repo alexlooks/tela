@@ -553,6 +553,18 @@ FamilyExtras parse_extras(const engine::Options& opts, int max_blocks, bool vali
       ex.aspect_ratio = std::string(val);
     } else if (key == "moe-profile") {
       ex.moe_profile = parse::toggle(key, val, false);
+    } else if (key == "qtip-direct") {
+      ex.qtip_direct = parse::toggle(key, val, false);
+    } else if (key == "qtip-fused") {
+      ex.qtip_fused = parse::toggle(key, val, false);
+    } else if (key == "qtip-gbps") {
+      ex.qtip_gbps = number<float>(key, val, val);
+      if (!(ex.qtip_gbps >= 0.1f && ex.qtip_gbps <= 256.f))
+        throw parse::ValidationError("qtip-gbps expects 0.1..256", "qtip-gbps");
+    } else if (key == "qtip-prefetch") {
+      ex.qtip_prefetch = val == "auto" ? -2 : number<int>(key, val, val);
+      if (val != "auto" && (ex.qtip_prefetch < 0 || ex.qtip_prefetch > 3))
+        throw parse::ValidationError("qtip-prefetch expects auto or 0..3", "qtip-prefetch");
     } else if (key == "qtip-block") {
       ex.qtip_block = val == "auto" ? -1 : val == "off" ? 0 : number<int>(key, val, val);
       if (!tela::magi2::qtip::valid_block(ex.qtip_block))

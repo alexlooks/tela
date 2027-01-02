@@ -230,12 +230,15 @@ void wgemm_down_asym_w4a8_preunpacked(const AsymW4A8Expert& expert, const std::i
                                       std::optional<W4A8TilePath> tile_path = std::nullopt,
                                       bool reuse_activation = false);
 
-void wgemm_up_asym_w4a8_preunpacked_i8(const AsymW4A8Expert& expert, const std::int8_t* w13_i8,
-                                       const __nv_bfloat16* x, int tokens,
-                                       const seppia::kernels::moe::RouteWork& work, void* act_i8_buf,
-                                       std::size_t act_i8_bytes, void* act_workspace,
-                                       std::size_t act_workspace_bytes, cudaStream_t stream,
-                                       bool reuse_activation = false);
+void wgemm_up_asym_w4a8_preunpacked_i8(const AsymW4A8Expert& expert, const std::int8_t* w13_i8, const __nv_bfloat16* x,
+                                       int tokens, const seppia::kernels::moe::RouteWork& work, void* act_i8_buf,
+                                       std::size_t act_i8_bytes, void* act_workspace, std::size_t act_workspace_bytes,
+                                       cudaStream_t stream, bool reuse_activation = false,
+                                       const float* qtip_steps = nullptr);
+
+void wgemm_down_qtip_i8(const AsymW4A8Expert& expert, const float* steps, const void* act_i8_buf,
+                        std::size_t act_i8_bytes, int tokens, const seppia::kernels::moe::RouteWork& work,
+                        __nv_bfloat16* down, cudaStream_t stream);
 
 void wgemm_down_asym_w4a8_preunpacked_i8(const AsymW4A8Expert& expert, const std::int8_t* w2_i8,
                                          const void* act_i8_buf, std::size_t act_i8_bytes, int tokens,

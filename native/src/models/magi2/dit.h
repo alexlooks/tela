@@ -107,6 +107,8 @@ struct GraphKey {
   std::uintptr_t audio_out_ptr = 0;
   std::uintptr_t scratch_ptr = 0;
   std::size_t scratch_bytes = 0;
+  bool qtip_fused = false;
+  bool qtip_direct = false;
   int qtip_block = 0;
   int moe_token_chunk = 0;
   std::uintptr_t stream_ptr = 0;
@@ -192,7 +194,14 @@ class Dit {
   int graph_captures() const noexcept { return graph_captures_; }  // dead-wiring-ok: L0 graph test inspection accessor
   int graph_replays() const noexcept { return graph_replays_; }  // dead-wiring-ok: L0 graph test inspection accessor
   const std::optional<GraphKey>& last_graph_key() const noexcept { return graph_key_; }  // dead-wiring-ok: L0 graph test inspection accessor
-  void set_qtip_block(int block) noexcept { qtip_block_ = block; }
+  void set_qtip(int block, bool direct, bool fused, int prefetch, double gbps) noexcept {
+    qtip_block_ = block;
+    qtip_direct_ = direct;
+    qtip_fused_ = fused;
+    prefetch_ = prefetch;
+    gbps_ = gbps;
+  }
+  int ring_slots() const noexcept { return ring_slots_; }
   int moe_token_chunk() const noexcept { return moe_token_chunk_; }  // dead-wiring-ok: L0 workspace test inspection accessor
 
  private:
@@ -261,6 +270,10 @@ class Dit {
   int spark_perm_rows_ = 0;
   int active_perm_rows_ = 0;
   int ring_slots_ = 0;
+  bool qtip_fused_ = false;
+  bool qtip_direct_ = false;
+  int prefetch_ = -1;
+  double gbps_ = 12;
   int qtip_block_ = 0;
   int moe_token_chunk_ = k_min_moe_token_chunk;
   std::unique_ptr<Ring> ring_;

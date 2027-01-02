@@ -118,6 +118,10 @@ struct FamilyExtras {
   bool has_explicit_seconds = false;
   bool enable_tier1 = true;
   bool moe_profile = false;
+  bool qtip_direct = false;
+  bool qtip_fused = false;
+  int qtip_prefetch = -1;
+  float qtip_gbps = 11.5f;
   int qtip_block = 0;
   bool qtip_selective = false;
   plan::Settings attention{};

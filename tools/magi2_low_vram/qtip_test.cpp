@@ -109,6 +109,9 @@ void verify_sample(const std::vector<std::uint8_t>& packed, const std::vector<st
         const float x = row[4 * j + k];
         check(x == decoded[k]);
         const float code = std::nearbyint(raw[4 * j + k] / step);
+        const unsigned word = tela::kernels::moe::qtip::pack_four(j ? packed[idx - 1] : 0, packed[idx], table.data(),
+                                                                  qtip::e4m3fn(scales[idx / 16]), step);
+        check(((word >> (8 * k)) & 255u) == (static_cast<unsigned>(int(code)) & 255u));
         const double error = x - code * scale;
         check(std::abs(code) <= 127 && std::abs(error) <= 0.501 * std::abs(scale));
         squared_error += error * error;

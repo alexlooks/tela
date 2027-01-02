@@ -1,6 +1,8 @@
 """Run matched MAGI-2 DMD2 renders and summarize optional Nsight Systems traces."""
 
 import argparse
+from contextlib import contextmanager
+import csv
 import json
 from pathlib import Path
 import re
@@ -26,6 +28,10 @@ BLOCKS["6-select64"] = "64"
 for name, block in BLOCKS.items():
     SWEEP[name] = ["--qtip-block", block]
 SWEEP["6-select64"] += ["--qtip-selective", "on"]
+SPEED = {"6-fused": ["--qtip-fused", "on"], "6-direct": ["--qtip-direct", "on"]}
+for depth in ("auto", "0", "1", "2", "3"):
+    SPEED["6-prefetch" + depth] = ["--qtip-prefetch", depth]
+SWEEP.update(SPEED)
 CASES.update(dict.fromkeys(SWEEP, (6, "off")))
 OWNED = {"--seed", "--steps", "--lora", "--knots", "--resume", "--stop-after-step",
          "--output", "-o", "--decode", "--denoise", "--step-cache", "--reuse",
@@ -41,7 +47,7 @@ def render_args(base, case, seed, lora, video):
     steps, cache = CASES[case]
     extra = []
     if case in SWEEP:
-        if any(a.startswith(("--spark", "--qtip-selective", "--moe-profile", "--qtip-block")) for a in base):
+        if any(a.startswith(("--spark", "--qtip-", "--moe-profile")) for a in base):
             raise ValueError("remove Spark and route flags for controlled sweeps")
         extra = ["--spark", "on" if "spark" in case else "off", *SWEEP[case]]
     return [*base, *extra, "--seed", str(seed), "--steps", str(steps), "--lora", f"{lora}:1.0",
@@ -71,6 +77,16 @@ def metrics(log, case):
             raise ValueError("unexpected selective unpack state")
         if case not in BLOCKS and fields.get("qtip_block", "0") != "0":
             raise ValueError("unexpected QTIP block mode in baseline")
+        direct, fused = case == "6-direct", case == "6-fused"
+        depth = case.removeprefix("6-prefetch") if case.startswith("6-prefetch") else "-1"
+        if (fields.get("qtip_direct", "0") != str(int(direct)) or
+                fields.get("qtip_fused", "0") != str(int(fused)) or
+                fields.get("qtip_prefetch", "-1") != ("-2" if depth == "auto" else depth)):
+            raise ValueError("QTIP path differs from requested experiment")
+        if case in SPEED and (not result["qtip"] or "qtip_slots" not in fields):
+            raise ValueError("expected Phase 1.7 QTIP telemetry")
+        if "qtip_slots" in fields:
+            result.update(direct=direct, fused=fused, ring_slots=int(fields["qtip_slots"]))
         if case in BLOCKS:
             block = fields.get("qtip_block")
             if (not result["qtip"] or block not in {"32", "64", "128", "256"} or
@@ -118,6 +134,49 @@ def trace_metrics(path):
         db.close()
 
 
+@contextmanager
+def monitor_gpu(device, path):
+    if device is None:
+        yield
+        return
+    query = ("timestamp,temperature.gpu,clocks.sm,utilization.gpu,"
+             "clocks_event_reasons.sw_thermal_slowdown,clocks_event_reasons.hw_thermal_slowdown")
+    status = {"complete": False}
+    with path.open("xb") as stream:
+        proc = subprocess.Popen(["nvidia-smi", "-i", device, "--query-gpu=" + query,
+                                 "--format=csv,noheader,nounits", "-l", "1"], stdout=stream)
+        try:
+            yield status
+        finally:
+            if proc.poll() is None:
+                status["complete"] = True
+                proc.terminate()
+            proc.wait()
+
+
+def gpu_summary(lines):
+    temps, clocks, slow = [], [], []
+    valid = True
+    for row in csv.reader(lines, skipinitialspace=True):
+        if len(row) != 6:
+            valid = False
+            continue
+        try:
+            temperature, clock, util = map(int, row[1:4])
+        except ValueError:
+            valid = False
+            continue
+        temps.append(temperature)
+        if util >= 50:
+            clocks.append(clock)
+        states = [v.strip().lower() for v in row[4:]]
+        if any(state not in ("active", "not active") for state in states):
+            valid = False
+        slow.append("active" in states)
+    return dict(peak_c=max(temps, default=None), busy_sm_mhz=statistics.median(clocks) if clocks else None,
+                thermal_samples=sum(slow) if slow and valid else None, samples=len(temps))
+
+
 def run_case(args, base, case, repeat):
     prefix = args.out / f"{case}-{repeat}"
     video = prefix.with_suffix(".mp4")
@@ -128,13 +187,23 @@ def run_case(args, base, case, repeat):
     if args.dry_run:
         return
     log = prefix.with_suffix(".log")
-    start = time.monotonic()
-    with log.open("xb") as stream:
+    gpu = getattr(args, "monitor_gpu", None)
+    telemetry = prefix.with_suffix(".csv")
+    with log.open("xb") as stream, monitor_gpu(gpu, telemetry) as status:
+        start = time.monotonic()
         subprocess.run(cmd, stdout=stream, stderr=subprocess.STDOUT, check=True)
-    elapsed = time.monotonic() - start
+        elapsed = time.monotonic() - start
     if not video.is_file() or not video.stat().st_size:
         raise ValueError(f"missing video: {video}")
     row = metrics(log.read_text(encoding="utf-8", errors="replace"), case)
+    if gpu is not None:
+        row.update(gpu_summary(telemetry.read_text(encoding="utf8", errors="replace").splitlines()))
+        if not status["complete"] or row["samples"] < elapsed * .9:
+            row["thermal_samples"] = None
+        if row["thermal_samples"] is None:
+            print("WARNING: thermal status unavailable. Check nvidia-smi support and CSV file.")
+        elif row["thermal_samples"]:
+            print("WARNING: thermal slowdown observed, excluding case from ranking")
     if case in ("6-tea", "6-taylor") and not row["cache_enabled"]:
         print("WARNING: no active cache confirmed. Check sampler, windows and log verbosity.")
     row.update(case=case, repeat=repeat, seed=args.seed, wall_s=elapsed, profiled=args.trace)
@@ -157,6 +226,7 @@ def main():
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--repeat", type=int, default=1)
     parser.add_argument("--cases", nargs="+", choices=CASES, default=list(CASES)[:4])
+    parser.add_argument("--monitor-gpu", metavar="ID", help="sample nvidia-smi for the selected physical GPU")
     parser.add_argument("--trace", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("base", nargs=argparse.REMAINDER)
@@ -171,17 +241,22 @@ def main():
             parser.error("missing DMD2 weights")
         args.out.mkdir(parents=True, exist_ok=False)
     times = {case: [] for case in args.cases}
+    walls = {case: [] for case in args.cases}
     for i in range(args.repeat):
         for case in (args.cases if i % 2 == 0 else reversed(args.cases)):
             row = run_case(args, base, case, i + 1)
             if row and case in SWEEP and case != "6-routes" and not args.trace:
+                if args.monitor_gpu is not None and row["thermal_samples"] != 0:
+                    continue
                 if "spark" in case and not row["spark_forwards"]:
                     print(f"WARNING: {case} inactive, excluded from ranking")
                 else:
                     times[case].append(row["dit_s"])
+                    walls[case].append(row["wall_s"])
     ranking = sorted((statistics.median(v), k) for k, v in times.items() if len(v) == args.repeat)
     if ranking:
-        print(json.dumps({"median_dit_seconds": ranking}))
+        end_to_end = sorted((statistics.median(v), k) for k, v in walls.items() if len(v) == args.repeat)
+        print(json.dumps({"median_wall_seconds": end_to_end, "median_dit_seconds": ranking}))
 
 
 if __name__ == "__main__":

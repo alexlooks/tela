@@ -34,6 +34,21 @@ void boundaries(m::VramPlanInput in) {
   in.total_usable_bytes = low.min_required_bytes;
   const auto exact = m::plan_vram(in);
   require(exact.fits && exact.peak_bytes == in.total_usable_bytes && exact.weight_vram_target == 0);
+  in.prefetch_extra = 3;
+  require(m::plan_vram(in).ring_slots == in.min_ring_slots);
+  const auto minimum = in.total_usable_bytes;
+  in.total_usable_bytes += 8 * in.piece_bytes.front();
+  for (const int depth : {0, 1, 2, 3}) {
+    in.prefetch_extra = depth;
+    const auto v = m::plan_vram(in);
+    require(v.fits && v.peak_bytes <= in.total_usable_bytes && v.ring_slots == in.min_ring_slots + depth);
+  }
+  in.prefetch_extra = -2;
+  in.pcie_gbps = 1;
+  require(m::plan_vram(in).ring_slots == in.min_ring_slots + 3);
+  in.pcie_gbps = 256;
+  require(m::plan_vram(in).ring_slots == in.min_ring_slots);
+  in.total_usable_bytes = minimum;
   --in.total_usable_bytes;
   require(!m::plan_vram(in).fits);
   in.allow_resident_weights = true;

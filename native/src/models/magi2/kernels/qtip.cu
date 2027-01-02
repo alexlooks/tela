@@ -35,7 +35,7 @@ __global__ void mark(const std::int32_t* routes, int pairs, int experts, std::ui
   if (tid < words && local[tid]) atomicOr(masks + blockIdx.y * words + tid, local[tid]);
 }
 
-template <int Cols, bool Select, bool Dot = false, bool Reuse = false>
+template <int Cols, bool Select, bool Dot = false, bool Reuse = false, bool Stats = false>
 __global__ void unpack_rows(const std::uint8_t* codes, const std::uint8_t* relative, const float* table,
                             const float* channels, std::int8_t* output, float* scales, const std::uint32_t* mask,
                             unsigned rows_per_expert, const std::int8_t* x = nullptr, std::int32_t* dots = nullptr,
@@ -80,6 +80,10 @@ __global__ void unpack_rows(const std::uint8_t* codes, const std::uint8_t* relat
     step = invalid ? 0.f : fmaxf(fmaxf(maxima[0], maxima[1]), fmaxf(maxima[2], maxima[3])) / 127.f;
     if (row_steps && tid == 0) row_steps[row] = step;
   }
+  if constexpr (Stats) {
+    if (!tid) scales[row] = invalid ? __uint_as_float(0x7fc00000u) : step * channels[row];
+    return;
+  }
   if (invalid) {
     if (tid == 0) scales[row] = __uint_as_float(0x7fc00000u);
     if constexpr (Dot) {
@@ -112,7 +116,6 @@ __global__ void unpack_rows(const std::uint8_t* codes, const std::uint8_t* relat
     if (!tid) dots[row] = partial[0] + partial[1] + partial[2] + partial[3];
   }
 }
-
 }
 
 cudaError_t partition_tiles(const void* tiles, const int* count, int capacity, int block, int groups, void* output,
@@ -132,6 +135,31 @@ cudaError_t mark_experts(const std::int32_t* routes, int heads, int pairs, int e
     return cudaErrorInvalidValue;
   const unsigned blocks = (static_cast<unsigned>(pairs) + 255u) / 256u;
   mark<<<dim3(blocks > 64 ? 64 : blocks, heads), 256, 0, stream>>>(routes, pairs, experts, masks);
+  return cudaGetLastError();
+}
+
+cudaError_t row_stats(const std::uint8_t* codes, const std::uint8_t* relative, const float* table,
+                      const float* channels, std::size_t rows, int cols, float* steps, float* scales,
+                      cudaStream_t stream, const std::uint32_t* mask, int rows_per_expert) {
+  if (!codes || !relative || !table || !channels || !steps || !scales || !rows || rows > 0x7fffffff ||
+      rows_per_expert < 1 || rows % rows_per_expert)
+    return cudaErrorInvalidValue;
+  auto launch = [&]<int Cols, bool Select>() {
+    unpack_rows<Cols, Select, false, false, true><<<static_cast<unsigned>(rows), 128, 0, stream>>>(
+        codes, relative, table, channels, nullptr, scales, mask, rows_per_expert, nullptr, nullptr, steps);
+  };
+  if (cols == 512) {
+    if (mask)
+      launch.operator()<512, true>();
+    else
+      launch.operator()<512, false>();
+  } else if (cols == 2048) {
+    if (mask)
+      launch.operator()<2048, true>();
+    else
+      launch.operator()<2048, false>();
+  } else
+    return cudaErrorInvalidValue;
   return cudaGetLastError();
 }
 

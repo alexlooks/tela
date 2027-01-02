@@ -20,6 +20,7 @@
 #include "models/common/graph.h"
 #include "models/magi2/kernels/ops.h"
 #include "models/magi2/kernels/qtip_block.h"
+#include "models/magi2/kernels/qtip_direct.h"
 #include "models/magi2/names.h"
 #include "models/magi2/options.h"
 #include "nn/ctx.h"
@@ -369,6 +370,10 @@ Dit& Dit::operator=(Dit&& other) noexcept {
   spark_perm_rows_ = std::exchange(other.spark_perm_rows_, 0);
   active_perm_rows_ = std::exchange(other.active_perm_rows_, 0);
   ring_slots_ = std::exchange(other.ring_slots_, 0);
+  qtip_fused_ = std::exchange(other.qtip_fused_, false);
+  qtip_direct_ = std::exchange(other.qtip_direct_, false);
+  prefetch_ = std::exchange(other.prefetch_, -1);
+  gbps_ = other.gbps_;
   qtip_block_ = std::exchange(other.qtip_block_, 0);
   moe_token_chunk_ = std::exchange(other.moe_token_chunk_, k_min_moe_token_chunk);
   layer_loras_ = std::move(other.layer_loras_);
@@ -749,6 +754,8 @@ VramPlan Dit::make_vram_plan(const WorkloadShape& wl, std::size_t extra_fixed_by
   pin.total_usable_bytes = vram::usable_bytes(device_, owned_vram_bytes, budget.vram_cap_bytes, 0);
   pin.piece_bytes = weights_.piece_bytes_table();
   pin.piece_align_bytes = k_align;
+  pin.prefetch_extra = prefetch_;
+  if (prefetch_ != -1) pin.pcie_gbps = gbps_;
   pin.min_ring_slots = weights_.min_ring_slots();
   pin.ring_slot_bytes = weights_.max_piece_bytes();
   pin.upload_scratch_bytes = weights_.upload_scratch_bytes();
@@ -813,6 +820,8 @@ GraphKey Dit::make_graph_key(const ForwardInput& in, cudaStream_t stream) const 
   k.audio_out_ptr = reinterpret_cast<std::uintptr_t>(in.audio_out_f32);
   k.scratch_ptr = reinterpret_cast<std::uintptr_t>(scratch_arena_.at(0));
   k.scratch_bytes = scratch_arena_.capacity();
+  k.qtip_fused = qtip_fused_;
+  k.qtip_direct = qtip_direct_;
   k.qtip_block = qtip_block_;
   k.moe_token_chunk = moe_token_chunk_;
   k.stream_ptr = reinterpret_cast<std::uintptr_t>(stream);
@@ -898,6 +907,8 @@ void Dit::prepare_workspace(int total_rows, int valid_rows, std::array<int, 3> s
     pin.total_usable_bytes = vram::usable_bytes(device_, owned_ws, weights_.options().budget.vram_cap_bytes, 0);
     pin.piece_bytes = streamed_bytes;
     pin.piece_align_bytes = k_align;
+    pin.prefetch_extra = prefetch_;
+    if (prefetch_ != -1) pin.pcie_gbps = gbps_;
     pin.min_ring_slots = streamed ? min_slots : 0;
     pin.ring_slot_bytes = streamed ? sp.slot_bytes : 0u;
     pin.upload_scratch_bytes = streamed ? post_b : 0u;
@@ -1634,17 +1645,21 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
             const bool can_pair_asym = !cap_active && mh.expert.w13_is_asym_w4a8 && mh.expert.w2_is_asym_w4a8 &&
                                        mh.expert.asym.gate_up != sw::GateUpLayout::nongated;
             const kmoe::W4A8FusedPath fused_path =
-                can_pair_asym
-                    ? kmoe::pick_w4a8_fused_path(e_inter, profile_.facts.cc, profile_.facts.smem, profile_.facts.l2,
-                                                 hoist_w2, mh.expert.asym.w2_is_sym_int4, mh.expert.asym.w2_bits,
-                                                 mh.expert.asym.group_size)
-                    : kmoe::W4A8FusedPath::none;
+                qtip && qtip_fused_ ? kmoe::W4A8FusedPath::preunpacked
+                : can_pair_asym ? kmoe::pick_w4a8_fused_path(e_inter, profile_.facts.cc, profile_.facts.smem,
+                                                             profile_.facts.l2, hoist_w2, mh.expert.asym.w2_is_sym_int4,
+                                                             mh.expert.asym.w2_bits, mh.expert.asym.group_size)
+                                : kmoe::W4A8FusedPath::none;
             const bool use_fused_i8 = (fused_path != kmoe::W4A8FusedPath::none);
-            if (qtip && qtip_block_ > 0) {
-              const tela::magi2::qtip::BlockedHead blocked(c, swork, moe_chunk, qtip_block_, use_fused_i8,
-                                                          eff_s > moe_chunk);
+            if (qtip && (qtip_block_ > 0 || qtip_direct_)) {
+              const auto* mask = in.qtip_selective && masks ? masks + h * mask_words : nullptr;
+              std::optional<tela::magi2::qtip::DirectHead> direct;
+              std::optional<tela::magi2::qtip::BlockedHead> blocked;
+              if (qtip_direct_)
+                direct.emplace(c, asym, swork, moe_chunk, mask, stream);
+              else
+                blocked.emplace(c, swork, moe_chunk, qtip_block_, use_fused_i8, eff_s > moe_chunk);
               if (!measuring) {
-                const auto* mask = in.qtip_selective && masks ? masks + h * mask_words : nullptr;
                 for (int r0 = 0; r0 < eff_s; r0 += moe_chunk) {
                   const int cnt = std::min(moe_chunk, eff_s - r0);
                   const auto start = std::size_t(h) * eff_s + r0;
@@ -1654,9 +1669,12 @@ void Dit::execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaSt
                     return kmoe::pick_w4a8_tile_path(cnt, top_k, n_exp, cols, profile_.facts.cc,
                                                      profile_.facts.smem, swork.tile_rows);
                   };
-                  blocked.run(asym, swork, routed_heads.data + start * d_head, cnt, mask, r0 != 0,
-                              stream, path(d_head), path(e_inter));
-                  smoe::combine(reinterpret_cast<const std::uint16_t*>(blocked.down),
+                  const auto* input = routed_heads.data + start * d_head;
+                  if (direct)
+                    direct->run(swork, input, cnt, stream);
+                  else
+                    blocked->run(asym, swork, input, cnt, mask, r0 != 0, stream, path(d_head), path(e_inter));
+                  smoe::combine(reinterpret_cast<const std::uint16_t*>(direct ? direct->down : blocked->down),
                                 router_wts_all.data + start * top_k, cnt,
                                 reinterpret_cast<std::uint16_t*>(split_out.data + start * d_head), stream, sshape);
                 }

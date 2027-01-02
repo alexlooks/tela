@@ -77,8 +77,12 @@ using Clock = std::chrono::steady_clock;
 using engine::elapsed_ms;
 using engine::emit_progress;
 
-constexpr std::array<engine::OptionDef, 50> k_family_options = {{
+constexpr std::array<engine::OptionDef, 54> k_family_options = {{
     {"moe-profile", engine::OptionKind::flag, engine::HttpMode::deny},
+    {"qtip-direct", engine::OptionKind::flag, engine::HttpMode::deny},
+    {"qtip-fused", engine::OptionKind::flag, engine::HttpMode::deny},
+    {"qtip-prefetch", engine::OptionKind::text, engine::HttpMode::deny},
+    {"qtip-gbps", engine::OptionKind::number, engine::HttpMode::deny},
     {"qtip-block", engine::OptionKind::text, engine::HttpMode::deny},
     {"qtip-selective", engine::OptionKind::flag, engine::HttpMode::deny},
     {"video-vae", engine::OptionKind::model_asset, engine::HttpMode::deny, engine::OptionRole::none, "vae"},
@@ -1215,9 +1219,18 @@ class Magi2Pipeline final : public engine::Pipeline {
     const auto available = extras_.qtip_block == -1
         ? vram::usable_bytes(device_, vram_mapped_bytes(), budget_cfg_.vram_cap_bytes, 0) : 0u;
     const int block = tela::magi2::qtip::resolve_block(extras_.qtip_block, available);
-    dit_.set_qtip_block(block);
+    const bool speed = extras_.qtip_direct || extras_.qtip_fused || extras_.qtip_prefetch != -1;
+    if (speed && (probed_quant_.moe_w13_format != WeightFormat::qtip_tcq_2bit || cfg_.moe_experts != 256 ||
+                  cfg_.moe_d_head() != 512 || cfg_.expert_intermediate != 2048 || !capture_hessians_.empty()))
+      throw parse::ValidationError("QTIP speed options require standard QTIP-2 without Hessian capture", "qtip-direct");
+    if (extras_.qtip_direct && extras_.qtip_fused)
+      throw parse::ValidationError("choose only one of qtip-direct and qtip-fused", "qtip-direct");
+    if ((extras_.qtip_direct || extras_.qtip_fused) && (block || profile_.facts.cc < 80 || profile_.facts.smem < 38144))
+      throw parse::ValidationError("QTIP fused paths need SM80+ and qtip-block off", "qtip-direct");
+    dit_.set_qtip(block, extras_.qtip_direct, extras_.qtip_fused, extras_.qtip_prefetch, extras_.qtip_gbps);
+    const bool selective = extras_.qtip_selective;
     perf::state().set_field("qtip_block", std::to_string(block));
-    const bool track_routes = extras_.moe_profile || extras_.qtip_selective;
+    const bool track_routes = extras_.moe_profile || selective;
     if (track_routes && (cfg_.moe_experts <= 0 || cfg_.moe_experts > 1024 || cfg_.moe_heads <= 0 ||
                          cfg_.moe_heads > 65535 || cfg_.moe_first_layer < 0 ||
                          cfg_.moe_last_layer < cfg_.moe_first_layer || cfg_.moe_last_layer >= cfg_.num_layers))
@@ -1371,7 +1384,7 @@ class Magi2Pipeline final : public engine::Pipeline {
     const window::Plan win_plan =
         window::plan(win_q, lat_t, n_audio, 0, extras_.window_frames, extras_.window_overlap, probe_win_fit,
                      window::NoFit{});
-    if ((track_routes || block) && win_plan.is_windowed())
+    if ((track_routes || block || speed) && win_plan.is_windowed())
       throw parse::ValidationError("magi2: QTIP block mode and route tracking require a single window", "window");
     validate_window_compat(extras_, eff_cfg_scale, win_plan, win_sched, eff_steps);
     if (win_plan.is_windowed() && !capture_hessians_.empty()) {
@@ -2050,7 +2063,7 @@ class Magi2Pipeline final : public engine::Pipeline {
       bool spark_resolved = false;
       fwd.spark_resolved = &spark_resolved;
       fwd.expert_masks = masks;
-      fwd.qtip_selective = extras_.qtip_selective;
+      fwd.qtip_selective = selective;
       if (masks) CUDA_CHECK(cudaMemsetAsync(masks, 0, mask_bytes, stream));
       dit_.forward(fwd, stream);
       ++forwards;
@@ -2124,7 +2137,11 @@ class Magi2Pipeline final : public engine::Pipeline {
       perf::state().set_field("qtip_rows", std::to_string(total_rows));
     }
     perf::state().set_field("magi2_spark", std::format("{}/{}", spark_forwards, forwards));
-    perf::state().set_field("qtip_selective", extras_.qtip_selective ? "1" : "0");
+    perf::state().set_field("qtip_selective", selective ? "1" : "0");
+    perf::state().set_field("qtip_direct", extras_.qtip_direct ? "1" : "0");
+    perf::state().set_field("qtip_fused", extras_.qtip_fused ? "1" : "0");
+    perf::state().set_field("qtip_prefetch", std::to_string(extras_.qtip_prefetch));
+    perf::state().set_field("qtip_slots", std::to_string(dit_.ring_slots()));
     const PieceSummary dit_ps = dit_.is_loaded() ? dit_.weights().summary() : PieceSummary{};
     std::size_t peak_vram = vram_mapped_bytes();
 
