@@ -1,6 +1,10 @@
 from pathlib import Path
+import sys
 import tempfile
 import unittest
+
+if __package__ is None:  # embedded Python (_pth) does not add the script dir
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from phase1 import metrics, render_args
 from routes import analyze

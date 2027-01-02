@@ -1,5 +1,11 @@
 import unittest
 
+from pathlib import Path
+import sys
+
+if __package__ is None:  # embedded Python (_pth) does not add the script dir
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
 from phase1 import BLOCKS, metrics, render_args
 from test_phase1 import PERF
 from transfer_plan import EXPERT, FULL, LUT, STRIDES, plan_head, runs, simulate
