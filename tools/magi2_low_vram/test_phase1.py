@@ -1,9 +1,13 @@
 import json
 from pathlib import Path
 import sqlite3
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
+
+if __package__ is None:  # embedded Python (_pth) does not add the script dir
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import phase1
 

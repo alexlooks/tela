@@ -7,7 +7,11 @@ import re
 import sqlite3
 import statistics
 import subprocess
+import sys
 import time
+
+if __package__ is None:  # embedded Python (_pth) does not add the script dir
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from routes import analyze
 

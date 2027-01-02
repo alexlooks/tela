@@ -2,6 +2,7 @@ cmake_minimum_required(VERSION 3.20)
 project(magi2_low_vram LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
+find_package(CUDAToolkit QUIET)
 set(src "${CMAKE_CURRENT_SOURCE_DIR}/../../native/src")
 enable_testing()
 add_executable(qtip_test qtip_test.cpp)
@@ -10,8 +11,10 @@ add_executable(core_tier_plan ${src}/../tests/cpu/core/core_tier_plan.cpp ${src}
 add_executable(qtip_loader ${src}/../tests/cpu/models/magi2_qtip.cpp)
 add_library(qtip_host STATIC
   ${src}/models/magi2/config.cpp ${src}/models/common/quant_meta.cpp
-  ${src}/core/safetensors.cpp ${src}/core/parse.cpp ${src}/core/os/fs.cpp ${src}/core/os/mem.cpp ${src}/core/os/proc.cpp)
-target_include_directories(qtip_host PRIVATE ${src} ${src}/../third_party)
+  ${src}/core/safetensors.cpp ${src}/core/parse.cpp ${src}/core/os/fs.cpp ${src}/core/os/mem.cpp ${src}/core/os/proc.cpp
+  ${src}/core/log.cpp ${src}/core/capacity_host.cpp ${src}/core/admission.cpp ${src}/core/capacity.cpp)
+target_include_directories(qtip_host PRIVATE ${src} ${src}/../third_party ${CUDAToolkit_INCLUDE_DIRS})
+  target_link_libraries(qtip_host PUBLIC CUDA::cudart)
 if(NOT APPLE AND NOT MSVC)
   target_compile_options(qtip_host PRIVATE -ffunction-sections -fdata-sections)
 endif()
